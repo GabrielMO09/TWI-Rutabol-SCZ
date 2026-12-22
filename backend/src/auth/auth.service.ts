@@ -5,6 +5,7 @@ import {
   HttpException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
@@ -13,8 +14,11 @@ import {
 } from '../micros/memory.service';
 import type { Profile, Role, Session, User } from '../micros/models';
 import { imageData, objectBody, password, requiredText, text } from '../micros/input';
+import { AccreditationFacade } from '../shared/accreditation.facade';
 import { AccreditationService, ACCOUNT_CONFLICT, registrationEmail } from '../shared/accreditation.service';
 import { AuditService } from '../shared/audit.service';
+import { legacyAccreditations } from '../shared/accreditation.repository';
+import { UserRepository } from '../shared/user.repository';
 import {
   exposeDevCode, hashPassword, matchesCode, matchesPassword, randomCode, sessionKey,
 } from '../shared/security';
@@ -32,6 +36,8 @@ export class AuthService {
     private readonly memory: MemoryService,
     private readonly accreditation: AccreditationService,
     private readonly audit: AuditService,
+    private readonly accreditations: AccreditationFacade,
+    @Optional() private readonly users?: UserRepository,
   ) {}
 
   async register(input: unknown): Promise<{
@@ -88,26 +94,34 @@ export class AuthService {
     const request = { institution: body.institution, code, institutionalCode: body.institutionalCode };
     const prepared = category === 'general'
       ? undefined : this.accreditation.prepareRequest(category, request);
-    if (prepared) await this.accreditation.verifyEnrollment(prepared);
-    const user = this.memory.addUser({
+    const outcome = prepared && await this.accreditations.verify(prepared, ci);
+    const profile: Profile = {
       userId, role: 'pasajero', name, category, code, photo, status: 'activo',
       ci, email, phone: `+591${localPhone}`, acceptedTermsAt: Date.now(),
-    }, secret);
-    const devCode = prepared && this.accreditation.startRequest(userId, prepared).devCode;
-    return { ...this.login(user.profile), ...(devCode && exposeDevCode() ? { devCode } : {}) };
+    };
+    // La cuenta se guarda antes de tocar la memoria; con solicitud, el repositorio de acreditación
+    // guarda ambas en la misma transacción.
+    if (!prepared || legacyAccreditations()) await this.users?.create(profile, secret);
+    const devCode = prepared &&
+      (await this.accreditations.start(profile, prepared, outcome!, { profile, secret })).devCode;
+    const user = this.memory.addUser(profile, secret);
+    return { ...await this.login(user.profile), ...(devCode && exposeDevCode() ? { devCode } : {}) };
   }
 
-  private login(profile: Profile): { token: string; profile: Profile } {
+  private async login(profile: Profile, replaces?: string): Promise<{ token: string; profile: Profile }> {
     const now = Date.now();
     const token = randomBytes(32).toString('base64url');
     const key = sessionKey(token);
-    this.memory.sessions.set(key, {
+    const session = {
       id: key.slice(0, 16),
       userId: profile.userId,
       createdAt: now,
       lastSeenAt: now,
       expiresAt: now + SESSION_MAX_AGE * 1000,
-    });
+    };
+    await this.users?.openSession(key, session, replaces);
+    if (replaces) this.memory.sessions.delete(replaces);
+    this.memory.sessions.set(key, session);
     this.memory.events.emit();
     return { token, profile: this.accreditation.profile(profile.userId) };
   }
@@ -138,9 +152,11 @@ export class AuthService {
     const account = this.memory.loginAccountAttempts.get(accountKey) ?? { failedAt: [], blockedUntil: 0 };
     account.failedAt = account.failedAt.filter((at) => at + LOGIN_ACCOUNT_WINDOW > now);
     account.failedAt.push(now);
-    if (account.failedAt.length >= 50) {
+    // El PIN del chofer tiene solo 4 dígitos: su cuenta se bloquea antes y por más tiempo.
+    const driver = accountKey.startsWith('chofer:');
+    if (account.failedAt.length >= (driver ? 10 : 50)) {
       account.failedAt = [];
-      account.blockedUntil = now + LOGIN_ACCOUNT_BLOCK;
+      account.blockedUntil = now + (driver ? LOGIN_ACCOUNT_WINDOW : LOGIN_ACCOUNT_BLOCK);
     }
     this.memory.loginAccountAttempts.set(accountKey, account);
 
@@ -185,14 +201,19 @@ export class AuthService {
             profile.ci?.toLowerCase() === normalized ||
             profile.email?.toLowerCase() === normalized),
       );
-      const valid = await matchesPassword(user?.secret ?? this.dummySecret, candidate);
+      const secret = user?.secret;
+      const valid = await matchesPassword(secret ?? this.dummySecret, candidate);
       this.blocked(key, accountKey);
       if (!user || !valid) this.failure(key, accountKey);
       if (user.profile.status === 'suspendido') throw new ForbiddenException(SUSPENDED);
       this.memory.loginAttempts.delete(key);
       if (role === 'chofer') this.memory.seedRequests(user.profile.busId!);
-      this.revokePresentedSession(authorization, cookie);
-      const result = this.login(user.profile);
+      const result = await this.login(user.profile, this.presentedSession(authorization, cookie));
+      // La contraseña cambió mientras se abría la sesión: no debe quedar viva.
+      if (user.secret !== secret) {
+        await this.closeSession(sessionKey(result.token));
+        throw new UnauthorizedException('Identificador o contraseña incorrectos.');
+      }
       if (role === 'control') {
         this.audit.log(user.profile, 'auth.login.control', user.profile.userId, 'ok', 'Sesión iniciada.');
       }
@@ -225,18 +246,26 @@ export class AuthService {
     return this.authenticate('control', text(body.id), body.password, ip, authorization, cookie);
   }
 
-  private revokePresentedSession(authorization?: string, cookie?: string): void {
+  /** Sesión válida que trae la petición: se reemplaza al iniciar otra. */
+  private presentedSession(authorization?: string, cookie?: string): string | undefined {
     const cookieToken = sessionCookieToken(cookie);
     const header = cookieToken === undefined ? authorization : `Bearer ${cookieToken}`;
     if (header === undefined) return;
     try {
       this.authenticateRequest(header);
-      this.memory.sessions.delete(sessionKey(this.token(header)));
+      return sessionKey(this.token(header));
     } catch (error) {
       if (!(error instanceof UnauthorizedException ||
         error instanceof ForbiddenException ||
         error instanceof NotFoundException)) throw error;
+      return undefined;
     }
+  }
+
+  private async closeSession(key: string): Promise<void> {
+    await this.users?.revokeSession(key);
+    this.memory.sessions.delete(key);
+    this.memory.events.emit();
   }
 
   private token(authorization?: string): string {
@@ -281,16 +310,14 @@ export class AuthService {
     return profile;
   }
 
-  refresh(authorization?: string) {
+  async refresh(authorization?: string) {
     const profile = this.resolve(authorization);
-    this.memory.sessions.delete(sessionKey(this.token(authorization)));
-    return this.login(profile);
+    return this.login(profile, sessionKey(this.token(authorization)));
   }
 
-  logout(authorization?: string): { ok: true } {
+  async logout(authorization?: string): Promise<{ ok: true }> {
     this.resolve(authorization);
-    this.memory.sessions.delete(sessionKey(this.token(authorization)));
-    this.memory.events.emit();
+    await this.closeSession(sessionKey(this.token(authorization)));
     return { ok: true };
   }
 
@@ -309,14 +336,13 @@ export class AuthService {
       }));
   }
 
-  revokeSession(id: string, authorization?: string): { ok: true } {
+  async revokeSession(id: string, authorization?: string): Promise<{ ok: true }> {
     const profile = this.resolve(authorization);
     const entry = [...this.memory.sessions.entries()].find(
       ([, session]) => session.id === id && session.userId === profile.userId,
     );
     if (!entry) throw new NotFoundException('Sesión no encontrada.');
-    this.memory.sessions.delete(entry[0]);
-    this.memory.events.emit();
+    await this.closeSession(entry[0]);
     return { ok: true };
   }
 
@@ -377,15 +403,18 @@ export class AuthService {
       }
       throw new BadRequestException('El código de recuperación no es válido o expiró.');
     }
+    // El código se consume antes de esperar: no sirve dos veces. Vuelve si no se pudo guardar.
     this.memory.recoveryCodes.delete(userId);
-    user.secret = hashPassword(next);
-    await user.secret;
-    this.revokeAll(userId);
-    this.memory.events.emit();
+    try {
+      await this.savePassword(user, next);
+    } catch (error) {
+      this.memory.recoveryCodes.set(userId, saved);
+      throw error;
+    }
     return { ok: true };
   }
 
-  updateProfile(input: unknown, authorization?: string): Profile {
+  async updateProfile(input: unknown, authorization?: string): Promise<Profile> {
     const profile = this.resolve(authorization);
     const body = objectBody(input);
     const name = body.name === undefined
@@ -395,6 +424,7 @@ export class AuthService {
     if (name === undefined && photo === undefined) {
       throw new BadRequestException('Indica el nombre o la fotografía.');
     }
+    await this.users?.update(profile.userId, { name, photo });
     const saved = this.memory.users.get(profile.userId)!.profile;
     if (name !== undefined) saved.name = name;
     if (photo !== undefined) saved.photo = photo;
@@ -417,17 +447,19 @@ export class AuthService {
     if (!await matchesPassword(user.secret, body.current)) {
       throw new UnauthorizedException('La contraseña actual es incorrecta.');
     }
-    const next = this.validateNewSecret(user, body.next);
-    user.secret = hashPassword(next);
-    await user.secret;
-    this.revokeAll(profile.userId);
-    this.memory.events.emit();
+    await this.savePassword(user, this.validateNewSecret(user, body.next));
     return { ok: true };
   }
 
-  private revokeAll(userId: string): void {
+  /** Contraseña nueva y cierre de todas las sesiones, en una transacción. */
+  private async savePassword(user: User, next: string): Promise<void> {
+    const { userId } = user.profile;
+    const secret = await hashPassword(next);
+    await this.users?.update(userId, { secret }, true);
+    user.secret = Promise.resolve(secret);
     for (const [token, session] of this.memory.sessions) {
       if (session.userId === userId) this.memory.sessions.delete(token);
     }
+    this.memory.events.emit();
   }
 }

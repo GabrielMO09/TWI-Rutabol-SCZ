@@ -1,18 +1,24 @@
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import type {
-  CallHandler, ExecutionContext, NestInterceptor, OnApplicationShutdown, OnModuleInit,
+  CallHandler, ExecutionContext, NestInterceptor, BeforeApplicationShutdown, OnModuleInit,
 } from '@nestjs/common';
-import { createHash } from 'node:crypto';
 import { mergeMap } from 'rxjs';
 import { DatabaseService } from '../database/database.service';
 import { MemoryService } from '../micros/memory.service';
-import type { Profile, Role, Secret, User } from '../micros/models';
+import type { Profile, Role } from '../micros/models';
 import { InstitutionsStore } from '../institutions/institutions.store';
 import { StopsStore } from '../stops/stops.store';
 import { CatalogStore } from './catalog.store';
+import { Journal } from '../shared/journal';
+import { PgTransportRegistry } from '../transport/pg-transport.registry';
+import { TransportRegistry } from '../transport/transport.registry';
 import { CasesStore } from './cases.store';
 import { MoneyStore } from './money.store';
 import { OperationsStore } from './operations.store';
+import { decodeSecret, encodeSecret, LOCKED_HASH, saveUser } from './users';
+import { password } from '../micros/input';
+import { demoSeed, hashPassword } from '../shared/security';
+import { legacyAccreditations } from '../shared/accreditation.repository';
 
 interface UserRow {
   identificador: string; nombre_completo: string; codigo: string | null; foto: string | null;
@@ -24,11 +30,9 @@ interface SessionRow {
   token_hash: string; identificador: string; creada_en: Date; ultimo_uso: Date; expira_en: Date;
 }
 
-export const encodeSecret = (secret: Secret) => `scrypt$${secret.salt}$${secret.hash.toString('hex')}`;
-export function decodeSecret(text: string): Secret {
-  const [, salt, hash] = text.split('$');
-  return { salt, hash: Buffer.from(hash, 'hex') };
-}
+export { decodeSecret, encodeSecret };
+
+const CONTROL_ID = 'control@rutabol.bo';
 
 /**
  * La memoria es el conjunto de trabajo y PostgreSQL la fuente de verdad para los datos persistidos.
@@ -38,16 +42,14 @@ export function decodeSecret(text: string): Secret {
  * de la BD en cada petición.
  */
 @Injectable()
-export class PersistenceService implements OnModuleInit, OnApplicationShutdown {
+export class PersistenceService implements OnModuleInit, BeforeApplicationShutdown {
   private readonly logger = new Logger(PersistenceService.name);
-  private readonly savedUsers = new Map<string, string>();
   private readonly savedSessions = new Map<string, string>();
   private readonly persistSessions = process.env.SESSION_STORE !== 'memory';
   private readonly catalog: CatalogStore;
   private readonly operations: OperationsStore;
   private readonly money: MoneyStore;
   private readonly cases: CasesStore;
-  private readonly photoHashes = new Map<string, { photo: string; hash: string }>();
   private timer?: ReturnType<typeof setInterval>;
   private queue: Promise<void> = Promise.resolve();
 
@@ -56,8 +58,10 @@ export class PersistenceService implements OnModuleInit, OnApplicationShutdown {
     private readonly memory: MemoryService,
     @Optional() private readonly institutions?: InstitutionsStore,
     @Optional() private readonly stops?: StopsStore,
+    @Optional() registry?: TransportRegistry,
+    @Optional() private readonly journal?: Journal,
   ) {
-    this.catalog = new CatalogStore(db, memory);
+    this.catalog = new CatalogStore(db, memory, registry ?? new PgTransportRegistry(db));
     this.operations = new OperationsStore(db, memory);
     this.money = new MoneyStore(db, memory);
     this.cases = new CasesStore(db, memory);
@@ -70,7 +74,8 @@ export class PersistenceService implements OnModuleInit, OnApplicationShutdown {
     this.timer.unref();
   }
 
-  async onApplicationShutdown() {
+  // Antes del apagado: DatabaseService cierra las conexiones recién en onApplicationShutdown.
+  async beforeApplicationShutdown() {
     if (this.timer) clearInterval(this.timer);
     await this.sync();
   }
@@ -86,18 +91,40 @@ export class PersistenceService implements OnModuleInit, OnApplicationShutdown {
     for (const row of users.rows) this.load(row);
     if (this.persistSessions) await this.hydrateSessions();
     const storedUsers = new Set(users.rows.map((row) => row.identificador));
-    for (const [id, user] of this.memory.users) {
-      if (storedUsers.has(id)) this.savedUsers.set(id, await this.userPrint(user));
-    }
     await this.catalog.hydrate();
     await this.stops?.hydrate();
     await this.institutions?.hydrate();
     await this.operations.hydrate();
     await this.money.hydrate();
     await this.cases.hydrate();
-    // Lo que exista en memoria y aún no esté en la BD (usuarios de demostración) se guarda ahora.
+    // Las cuentas de demostración que falten: el resto ya se guarda al crearse.
+    await this.step('las cuentas iniciales', () => this.seedUsers(storedUsers));
+    const controlHash = users.rows.find((row) => row.identificador === CONTROL_ID)?.password_hash;
+    await this.step('la cuenta de control', () => this.bootstrapControl(controlHash));
     await this.sync();
-    this.logger.log(`Usuarios en base de datos: ${this.savedUsers.size}.`);
+    await this.step('las tarifas y choferes iniciales', () => this.catalog.seed());
+    // Con el repositorio como único escritor, aquí solo se guardan las de demostración que falten.
+    if (!legacyAccreditations()) await this.step('las acreditaciones', () => this.cases.runAccreditations());
+    this.logger.log(`Usuarios cargados: ${this.memory.users.size}.`);
+  }
+
+  /** Da al control su clave desde CONTROL_PASSWORD solo si no tiene una propia; nunca la sobrescribe. */
+  private async bootstrapControl(storedHash?: string) {
+    if (storedHash && storedHash !== LOCKED_HASH) return;
+    const value = process.env.CONTROL_PASSWORD;
+    const existing = this.memory.users.get(CONTROL_ID);
+    if (!value) {
+      if (!demoSeed()) {
+        this.logger.warn('El control no tiene contraseña: define CONTROL_PASSWORD en .env.');
+      }
+      return;
+    }
+    const profile: Profile = existing?.profile ??
+      { userId: CONTROL_ID, role: 'control', name: 'Centro de Control', status: 'activo' };
+    const secret = await hashPassword(password(value));
+    await this.db.tx((client) => saveUser(client, CONTROL_ID, profile, secret));
+    if (existing) existing.secret = Promise.resolve(secret);
+    else this.memory.addUser(profile, secret);
   }
 
   private async hydrateSessions() {
@@ -133,7 +160,8 @@ export class PersistenceService implements OnModuleInit, OnApplicationShutdown {
         ...identity,
         name: row.nombre_completo, status: row.estado, photo: row.foto ?? undefined,
       });
-      existing.secret = Promise.resolve(secret);
+      // Cuenta bloqueada en la BD: con la demo activa conserva la clave de demostración.
+      if (row.password_hash !== LOCKED_HASH) existing.secret = Promise.resolve(secret);
       existing.createdAt = row.creado_en.getTime();
       return;
     }
@@ -152,26 +180,6 @@ export class PersistenceService implements OnModuleInit, OnApplicationShutdown {
     this.memory.addUser(profile, secret).createdAt = row.creado_en.getTime();
   }
 
-  private async userPrint(user: User): Promise<string> {
-    const { profile } = user;
-    const secret = await user.secret;
-    let photo = '';
-    if (profile.photo) {
-      // El hash de una foto de varios MB se calcula una sola vez mientras la foto no cambie.
-      const cached = this.photoHashes.get(profile.userId);
-      if (cached?.photo === profile.photo) photo = cached.hash;
-      else {
-        photo = createHash('sha1').update(profile.photo).digest('hex');
-        this.photoHashes.set(profile.userId, { photo: profile.photo, hash: photo });
-      }
-    }
-    return JSON.stringify([
-      profile.name, profile.status, profile.category, profile.code ?? profile.busId, profile.role,
-      profile.ci, profile.email, profile.phone, profile.acceptedTermsAt,
-      photo, encodeSecret(secret),
-    ]);
-  }
-
   // El último uso se redondea al minuto para no escribir en la BD en cada petición.
   private sessionPrint(session: { expiresAt: number; lastSeenAt: number }) {
     return `${session.expiresAt}|${Math.floor(session.lastSeenAt / 60000)}`;
@@ -183,93 +191,59 @@ export class PersistenceService implements OnModuleInit, OnApplicationShutdown {
     return this.queue;
   }
 
-  /** Cada paso aislado: si uno falla se registra y se reintenta, y los que dependen de él se saltan. */
-  private async step(name: string, work: () => Promise<void>): Promise<boolean> {
+  /** Cada paso aislado: si uno falla se registra y se reintenta. */
+  private async step(name: string, work: () => Promise<void>): Promise<void> {
     try {
       await work();
-      return true;
     } catch (error) {
       this.logger.error(`No se pudo guardar ${name} en PostgreSQL: ${error instanceof Error ? error.message : error}`);
-      return false;
     }
   }
 
   private async runAll() {
-    if (!await this.step('usuarios y sesiones', () => this.run())) return;
-    if (!await this.step('el catálogo', () => this.catalog.run())) return;
+    await this.step('el último uso de las sesiones', () => this.run());
+    // Cada paso reintenta por su cuenta: que uno falle no deja sin guardar a los demás.
+    await this.step('el catálogo', () => this.catalog.run());
     if (this.stops) {
       const stops = this.stops;
       await this.step('las paradas', () => stops.run());
     }
     await this.step('la operación', () => this.operations.run());
-    if (await this.step('el dinero (tarjetas y pasajes)', () => this.money.runMoney())) {
-      await this.step('los reclamos', () => this.cases.runClaims());
-    }
-    await this.step('las acreditaciones', () => this.cases.runAccreditations());
+    await this.step('el dinero (tarjetas y pasajes)', () => this.money.runMoney());
+    // Reintenta la auditoría y los avisos que hayan quedado en cola.
+    await this.journal?.flush();
+    if (legacyAccreditations()) await this.step('las acreditaciones', () => this.cases.runAccreditations());
   }
 
-  private async run() {
-    const users: [string, User, string][] = [];
-    for (const [id, user] of this.memory.users) {
-      const print = await this.userPrint(user);
-      if (this.savedUsers.get(id) !== print) users.push([id, user, print]);
-    }
-    const sessions = this.persistSessions
-      ? [...this.memory.sessions].flatMap(([key, session]) => {
-          const print = this.sessionPrint(session);
-          return this.savedSessions.get(key) === print ? [] : [[key, session, print] as const];
-        })
-      : [];
-    const revoked = this.persistSessions
-      ? [...this.savedSessions.keys()].filter((key) => !this.memory.sessions.has(key))
-      : [];
-    if (!users.length && !sessions.length && !revoked.length) return;
+  private async seedUsers(stored: Set<string>) {
+    const missing = [...this.memory.users].filter(([id]) => !stored.has(id));
+    if (!missing.length) return;
     await this.db.tx(async (client) => {
-      for (const [id, user] of users) {
-        const { profile } = user;
+      for (const [id, user] of missing) await saveUser(client, id, user.profile, await user.secret);
+    });
+  }
+
+  /** Las sesiones se abren y revocan en UserRepository; aquí solo se actualiza su último uso. */
+  private async run() {
+    if (!this.persistSessions) return;
+    for (const key of this.savedSessions.keys()) {
+      if (!this.memory.sessions.has(key)) this.savedSessions.delete(key);
+    }
+    const changed = [...this.memory.sessions].flatMap(([key, session]) => {
+      const print = this.sessionPrint(session);
+      return this.savedSessions.get(key) === print ? [] : [[key, session, print] as const];
+    });
+    if (!changed.length) return;
+    await this.db.tx(async (client) => {
+      for (const [key, session] of changed) {
         await client.query(
-          `INSERT INTO rutabol.usuario(identificador,nombre_completo,codigo,correo,foto,categoria,
-                                       password_hash,estado,ci,telefono,acepto_terminos_en)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,to_timestamp($11/1000.0))
-           ON CONFLICT (identificador) DO UPDATE SET nombre_completo=EXCLUDED.nombre_completo,
-             codigo=EXCLUDED.codigo,foto=EXCLUDED.foto,categoria=EXCLUDED.categoria,
-             password_hash=EXCLUDED.password_hash,estado=EXCLUDED.estado,
-             ci=coalesce(EXCLUDED.ci,usuario.ci),correo=coalesce(EXCLUDED.correo,usuario.correo),
-             telefono=coalesce(EXCLUDED.telefono,usuario.telefono),
-             acepto_terminos_en=coalesce(EXCLUDED.acepto_terminos_en,usuario.acepto_terminos_en)`,
-          [
-            id, profile.name, profile.code ?? profile.busId ?? null,
-            profile.email ?? (profile.role !== 'chofer' && id.includes('@') ? id : null),
-            profile.photo ?? null, profile.category ?? null,
-            encodeSecret(await user.secret), profile.status, profile.ci ?? null,
-            profile.phone ?? null, profile.acceptedTermsAt ?? null,
-          ],
-        );
-        await client.query(
-          `INSERT INTO rutabol.usuario_rol(id_usuario,id_rol)
-           SELECT u.id_usuario,r.id_rol FROM rutabol.usuario u, rutabol.rol r
-            WHERE u.identificador=$1 AND r.nombre=$2 ON CONFLICT DO NOTHING`,
-          [id, profile.role],
-        );
-      }
-      for (const [key, session] of sessions) {
-        await client.query(
-          `INSERT INTO rutabol.sesion(id_usuario,token_hash,creada_en,ultimo_uso,expira_en)
-           VALUES((SELECT id_usuario FROM rutabol.usuario WHERE identificador=$2),$1,
-                  to_timestamp($3/1000.0),to_timestamp($4/1000.0),to_timestamp($5/1000.0))
-           ON CONFLICT (token_hash) DO UPDATE SET ultimo_uso=EXCLUDED.ultimo_uso,expira_en=EXCLUDED.expira_en`,
-          [key, session.userId, session.createdAt, session.lastSeenAt, session.expiresAt],
-        );
-      }
-      for (const key of revoked) {
-        await client.query(
-          'UPDATE rutabol.sesion SET revocada_en=now() WHERE token_hash=$1 AND revocada_en IS NULL', [key],
+          `UPDATE rutabol.sesion SET ultimo_uso=to_timestamp($2/1000.0),expira_en=to_timestamp($3/1000.0)
+            WHERE token_hash=$1 AND revocada_en IS NULL`,
+          [key, session.lastSeenAt, session.expiresAt],
         );
       }
     });
-    for (const [id, , print] of users) this.savedUsers.set(id, print);
-    for (const [key, , print] of sessions) this.savedSessions.set(key, print);
-    for (const key of revoked) this.savedSessions.delete(key);
+    for (const [key, , print] of changed) this.savedSessions.set(key, print);
   }
 }
 

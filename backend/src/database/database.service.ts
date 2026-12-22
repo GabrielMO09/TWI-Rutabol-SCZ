@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import type { OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import type { OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import { Pool } from 'pg';
 import type { PoolClient, QueryResult, QueryResultRow } from 'pg';
 
@@ -15,6 +15,8 @@ export class Db {
       max: 10,
       connectionTimeoutMillis: 5000,
       statement_timeout: 10000,
+      // Del lado del cliente: si el servidor no responde, statement_timeout no llega a actuar.
+      query_timeout: 12000,
       ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: true } : undefined,
     });
     this.pool.on('error', (error) => onError(`Conexión inactiva con error (${name}): ${error.message}`));
@@ -36,16 +38,18 @@ export class Db {
   /** Ejecuta varias consultas en una sola transacción; revierte si algo falla. */
   async tx<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
+    let broken = false;
     try {
       await client.query('BEGIN');
       const result = await work(client);
       await client.query('COMMIT');
       return result;
     } catch (error) {
-      await client.query('ROLLBACK');
+      // Si ni siquiera revierte, la conexión no vuelve al pool.
+      await client.query('ROLLBACK').catch(() => { broken = true; });
       throw error;
     } finally {
-      client.release();
+      client.release(broken);
     }
   }
 }
@@ -62,7 +66,7 @@ const REQUIRED = [
  * `academic` (registro académico) y `transport` (registro de transporte). Entre bases no hay FK.
  */
 @Injectable()
-export class DatabaseService extends Db implements OnModuleInit, OnModuleDestroy {
+export class DatabaseService extends Db implements OnModuleInit, OnApplicationShutdown {
   readonly academic: Db;
   readonly transport: Db;
 
@@ -99,7 +103,7 @@ export class DatabaseService extends Db implements OnModuleInit, OnModuleDestroy
     }
   }
 
-  async onModuleDestroy() {
+  async onApplicationShutdown() {
     await Promise.all([this.academic.end(), this.transport.end()]);
     await this.end();
   }

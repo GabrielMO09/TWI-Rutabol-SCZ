@@ -72,11 +72,11 @@ export class AuthController {
   }
 
   @Post('refresh')
-  refresh(
+  async refresh(
     @Res({ passthrough: true }) response: Response,
     @Headers('authorization') authorization?: string,
   ) {
-    const { token, profile } = this.auth.refresh(authorization);
+    const { token, profile } = await this.auth.refresh(authorization);
     setSessionCookie(response, token);
     return { profile };
   }

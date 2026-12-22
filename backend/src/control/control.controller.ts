@@ -7,6 +7,8 @@ import type { AuthRequest } from '../auth/roles.guard';
 import { ClaimsService } from '../claims/claims.service';
 import { OpsService } from '../ops/ops.service';
 import { ControlService } from './control.service';
+import { listAcademicStudents } from '../shared/academic.gateway';
+import { AuditService } from '../shared/audit.service';
 import { paginate } from "../shared/pagination";
 import { ReportsService } from './reports.service';
 
@@ -18,7 +20,16 @@ export class ControlManagementController {
     private readonly claims: ClaimsService,
     private readonly ops: OpsService,
     private readonly reports: ReportsService,
+    private readonly audit: AuditService,
   ) {}
+
+  // Son datos personales: también queda anotado quién los consultó.
+  @Get('academic-students')
+  async academicStudents(@Req() request: AuthRequest) {
+    const institutions = await listAcademicStudents();
+    this.audit.log(request.profile, 'registros.consultar', 'instituciones', 'ok', 'Consulta de estudiantes.');
+    return institutions;
+  }
 
   @Get('overview')
   overview() {

@@ -14,7 +14,7 @@ describe('Centro de Control', () => {
     jest.restoreAllMocks();
   });
 
-  it('siempre devuelve todos los checks, con y sin problemas', () => {
+  it('siempre devuelve todos los checks, con y sin problemas', async () => {
     context.memory.onModuleInit();
     let overview = context.control.overview();
     expect(overview.health.map((item) => item.id)).toEqual([...HEALTH_IDS]);
@@ -35,7 +35,7 @@ describe('Centro de Control', () => {
       id: 'REC-test', at: now - 10001, amount: 10, method: 'qr',
       status: 'pendiente', idempotencyKey: 'demo',
     });
-    context.claims.create(context.accreditation.profile('7654321'), {
+    await context.claims.create(context.accreditation.profile('7654321'), {
       line: bus.line, internal: bus.internal, tripAt: now - 1000,
       description: 'Reclamo pendiente de respuesta.',
     });
@@ -56,26 +56,26 @@ describe('Centro de Control', () => {
   it('crea buses sin duplicar interno o placa y los incorpora al simulador tras iniciar jornada', async () => {
     const actor = context.accreditation.profile('control@rutabol.bo');
     const body = { line: '17', internal: '100', plate: '5555-AAA', max: 20 };
-    const bus = context.control.createBus(actor, body);
+    const bus = await context.control.createBus(actor, body);
     expect(bus).toMatchObject({ id: '17-100', source: 'simulado', onDuty: false });
-    expect(() => context.control.createBus(actor, body)).toThrow('Ya existe una unidad');
-    expect(() => context.control.createBus(actor, { ...body, internal: '101' }))
-      .toThrow('La placa ya está registrada');
-    expect(() => context.control.updateBus(actor, bus.id, { plate: '2345-abc' })).toThrow();
-    expect(() => context.control.updateBus(actor, bus.id, { max: 17 })).toThrow();
-    context.control.createDriver(actor, {
+    await expect(context.control.createBus(actor, body)).rejects.toThrow('Ya existe una unidad');
+    await expect(context.control.createBus(actor, { ...body, internal: '101' }))
+      .rejects.toThrow('La placa ya está registrada');
+    await expect(context.control.updateBus(actor, bus.id, { plate: '2345-abc' })).rejects.toThrow();
+    await expect(context.control.updateBus(actor, bus.id, { max: 17 })).rejects.toThrow();
+    await context.control.createDriver(actor, {
       name: 'Chofer Nuevo', line: '17', internal: '100', pin: '4321',
     });
-    expect(() => context.control.createDriver(actor, {
+    await expect(context.control.createDriver(actor, {
       name: 'Otro Chofer', line: '17', internal: '100', pin: '4321',
-    })).toThrow();
+    })).rejects.toThrow();
     const driver = `Bearer ${(await context.auth.loginDriver({
       line: '17', internal: '100', pin: '4321',
     })).token}`;
     context.ops.setJornada(true, driver, { lat: -17.78, lng: -63.18 });
     context.memory.tick();
     expect(context.memory.buses.find((item) => item.id === bus.id)!.progress).toBeCloseTo(0.003);
-    context.control.updateBus(actor, bus.id, { active: false });
+    await context.control.updateBus(actor, bus.id, { active: false });
     expect(context.publicService.world().buses.some((item) => item.id === bus.id)).toBe(false);
     expect(context.publicService.nearby({ lat: -17.7834, lng: -63.1821 })
       .items.some((item) => item.bus.id === bus.id)).toBe(false);
@@ -84,20 +84,20 @@ describe('Centro de Control', () => {
 
   it('gestiona líneas y conductores sin revelar secretos', async () => {
     const actor = context.accreditation.profile('control@rutabol.bo');
-    expect(() => context.control.createLine(actor, {
+    await expect(context.control.createLine(actor, {
       id: '99', name: 'Línea 99', waypoints: [[100, 0], [0, 0]],
-    })).toThrow();
-    const line = context.control.createLine(actor, {
+    })).rejects.toThrow();
+    const line = await context.control.createLine(actor, {
       id: '99', name: 'Línea 99', waypoints: [[-17.78, -63.18], [-17.79, -63.19]],
     });
-    context.control.updateLine(actor, line.id, { active: false });
+    await context.control.updateLine(actor, line.id, { active: false });
     expect(context.publicService.lines().some((item) => item.id === line.id)).toBe(false);
-    context.control.updateDriver(actor, 'chofer:17-045', { name: 'Carlos Actualizado', pin: '5678' });
+    await context.control.updateDriver(actor, 'chofer:17-045', { name: 'Carlos Actualizado', pin: '5678' });
     const login = await context.auth.loginDriver({ line: '17', internal: '045', pin: '5678' });
     expect(login.profile.name).toBe('Carlos Actualizado');
     expect(JSON.stringify(context.control.drivers())).not.toContain('"pin"');
     expect(JSON.stringify(context.control.users())).not.toContain('"secret"');
-    context.control.setUserStatus(actor, '7654321', { status: 'suspendido' });
+    await context.control.setUserStatus(actor, '7654321', { status: 'suspendido' });
     await expect(context.auth.loginPassenger({ id: '7654321', password: '123456' }))
       .rejects.toThrow('Tu cuenta está suspendida.');
   });
@@ -112,7 +112,7 @@ describe('Centro de Control', () => {
     context.ops.cash('17-045', {
       category: 'escolar', token: context.credentials.issue('rude80480123').token,
     }, driver);
-    context.micros.createTicket({ busId: '17-045', idempotencyKey: 'reporte' }, passenger);
+    await context.micros.createTicket({ busId: '17-045', idempotencyKey: 'reporte' }, passenger);
     const json = context.reports.report({ format: 'json', from: '0', line: '17' });
     expect(json.format).toBe('json');
     expect(json.data).toMatchObject({

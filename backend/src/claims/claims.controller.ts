@@ -2,6 +2,7 @@ import { Body, Controller, Get, Post, Req } from '@nestjs/common';
 import { Roles } from '../auth/roles.guard';
 import type { AuthRequest } from '../auth/roles.guard';
 import { MemoryService } from '../micros/memory.service';
+import { NotificationsService } from '../shared/notifications.service';
 import { ClaimsService } from './claims.service';
 
 @Controller('api')
@@ -10,6 +11,7 @@ export class ClaimsController {
   constructor(
     private readonly claims: ClaimsService,
     private readonly memory: MemoryService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   @Post('claims')
@@ -31,10 +33,6 @@ export class ClaimsController {
 
   @Post('notifications/read-all')
   readAll(@Req() request: AuthRequest) {
-    for (const item of this.memory.notifications.get(request.profile.userId) ?? []) {
-      item.read = true;
-    }
-    this.memory.events.emit();
-    return { ok: true };
+    return this.notificationsService.readAll(request.profile.userId);
   }
 }

@@ -1,4 +1,10 @@
 import { fixture } from '../test-support';
+import { AuthService } from '../auth/auth.service';
+import { PgJournal } from './pg-journal';
+import { AuditService } from '../shared/audit.service';
+import { NotificationsService } from '../shared/notifications.service';
+import { PgUserRepository } from './pg-user.repository';
+import type { DatabaseService } from '../database/database.service';
 import { PersistenceService, encodeSecret } from './persistence.service';
 import { hashPassword } from '../shared/security';
 
@@ -14,7 +20,7 @@ class FakeDb {
     if (sql.includes('count(*)::int')) return Promise.resolve({ rows: [{ n: 0 }] });
     if (sql.includes('FROM rutabol.usuario u')) return Promise.resolve({ rows: this.users });
     if (sql.includes('FROM rutabol.sesion s')) return Promise.resolve({ rows: this.sessions });
-    return Promise.resolve({ rows: [] });
+    return Promise.resolve({ rows: [], rowCount: 1 });
   };
 
   tx = <T>(work: (client: { query: FakeDb['query'] }) => Promise<T>) => work({ query: this.query });
@@ -52,32 +58,38 @@ describe('PersistenceService', () => {
     ctx.close();
   });
 
-  it('guarda solo la sesión nueva y revoca la cerrada, sin guardar el token en claro', async () => {
+  it('abre y revoca la sesión en el momento, sin guardar el token en claro', async () => {
     const { ctx, db, persistence } = await setup();
     await persistence.hydrate();
+    const auth = new AuthService(
+      ctx.memory, ctx.accreditation, ctx.audit, ctx.facade, new PgUserRepository(db as unknown as DatabaseService),
+    );
     db.calls.length = 0;
-    const { token } = await ctx.auth.loginPassenger({ id: '7654321', password: '123456' });
-    await persistence.sync();
+    const { token } = await auth.loginPassenger({ id: '7654321', password: '123456' });
     expect(db.count('INSERT INTO rutabol.sesion')).toBe(1);
     expect(db.calls.flatMap((call) => call.params)).not.toContain(token);
     db.calls.length = 0;
-    ctx.auth.logout(`Bearer ${token}`);
-    await persistence.sync();
+    await auth.logout(`Bearer ${token}`);
     expect(db.count('UPDATE rutabol.sesion SET revocada_en')).toBe(1);
+    db.calls.length = 0;
+    await persistence.sync();
+    expect(db.calls).toHaveLength(0);
     ctx.close();
   });
 
-  it('un cambio de contraseña guarda únicamente a ese usuario', async () => {
+  it('un cambio de contraseña escribe solo esa columna y revoca las sesiones', async () => {
     const { ctx, db, persistence } = await setup();
     await persistence.hydrate();
-    const { token } = await ctx.auth.loginPassenger({ id: '7654321', password: '123456' });
-    await persistence.sync();
+    const auth = new AuthService(
+      ctx.memory, ctx.accreditation, ctx.audit, ctx.facade, new PgUserRepository(db as unknown as DatabaseService),
+    );
+    const { token } = await auth.loginPassenger({ id: '7654321', password: '123456' });
     db.calls.length = 0;
-    await ctx.auth.changePassword({ current: '123456', next: 'nueva-clave-9' }, `Bearer ${token}`);
-    await persistence.sync();
-    expect(db.count('INSERT INTO rutabol.usuario(')).toBe(1);
-    expect(db.calls.find((call) => call.sql.includes('INSERT INTO rutabol.usuario('))!.params[0])
-      .toBe('7654321');
+    await auth.changePassword({ current: '123456', next: 'nueva-clave-9' }, `Bearer ${token}`);
+    const update = db.calls.find((call) => call.sql.includes('UPDATE rutabol.usuario'))!;
+    expect(update.params.slice(0, 4)).toEqual(['7654321', null, null, null]);
+    expect(db.count('UPDATE rutabol.sesion SET revocada_en')).toBe(1);
+    expect(db.count('INSERT INTO rutabol.usuario(')).toBe(0);
     ctx.close();
   });
 
@@ -123,22 +135,21 @@ describe('PersistenceService', () => {
     ctx.close();
   });
 
-  it('modificar una unidad o las tarifas guarda solo ese cambio', async () => {
+  it('modificar una unidad guarda solo ese cambio; las tarifas ya no pasan por la sincronización', async () => {
     const { ctx, db, persistence } = await setup();
     await persistence.hydrate();
     const actor = ctx.memory.users.get('control@rutabol.bo')!.profile;
     db.calls.length = 0;
-    ctx.control.updateBus(actor, '17-045', { plate: '9999-ZZZ' });
+    await ctx.control.updateBus(actor, '17-045', { plate: '9999-ZZZ' });
     await persistence.sync();
     expect(db.count('INSERT INTO transporte.unidad_transporte')).toBe(1);
     expect(db.count('INSERT INTO rutabol.unidad_transporte')).toBe(1);
     expect(db.count('INSERT INTO transporte.linea')).toBe(0);
     expect(db.count('INSERT INTO rutabol.linea')).toBe(0);
     db.calls.length = 0;
-    ctx.fares.update(actor, { general: 4, reason: 'nueva disposicion oficial' });
+    await ctx.fares.update(actor, { general: 4, reason: 'nueva disposicion oficial' });
     await persistence.sync();
-    expect(db.count('UPDATE rutabol.tarifa SET vigente_hasta')).toBe(1);
-    expect(db.count('INSERT INTO rutabol.tarifa')).toBe(3);
+    expect(db.count('rutabol.tarifa')).toBe(0);
     ctx.close();
   });
 
@@ -148,10 +159,10 @@ describe('PersistenceService', () => {
     db.query = ((sql: string) => {
       db.calls.push({ sql, params: [] });
       if (sql.includes('FROM transporte.linea l')) {
-        return Promise.resolve({ rows: [{ numero: '90', nombre: 'Línea 90', estado: 'activa', puntos: [[-17.78, -63.18], [-17.79, -63.17]] }] });
+        return Promise.resolve({ rows: [{ id: '90', name: 'Línea 90', active: true, waypoints: [[-17.78, -63.18], [-17.79, -63.17]] }] });
       }
       if (sql.includes('FROM transporte.unidad_transporte u')) {
-        return Promise.resolve({ rows: [{ linea: '90', numero_interno: '001', placa: '1111-AAA', capacidad_maxima: 21, estado: 'habilitada' }] });
+        return Promise.resolve({ rows: [{ line: '90', internal: '001', plate: '1111-AAA', max: 21, active: true }] });
       }
       if (sql.includes('FROM rutabol.tarifa t')) {
         return Promise.resolve({ rows: [
@@ -170,15 +181,18 @@ describe('PersistenceService', () => {
     ctx.close();
   });
 
-  it('guarda la auditoría y la notificación nuevas sin repetir las ya guardadas', async () => {
-    const { ctx, db, persistence } = await setup();
+  it('escribe la auditoría y los avisos al ocurrir, sin repetirlos en la sincronización', async () => {
+    const { ctx, db } = await setup();
+    const journal = new PgJournal(db as unknown as DatabaseService);
+    const persistence = new PersistenceService(db as never, ctx.memory, undefined, undefined, undefined, journal);
     await persistence.hydrate();
     db.calls.length = 0;
-    await ctx.auth.loginControl({ id: 'control@rutabol.bo', password: 'control123' });
-    await persistence.sync();
+    new AuditService(ctx.memory, journal).log(
+      { userId: 'control@rutabol.bo', role: 'control' }, 'prueba.auditar', 'x', 'ok', 'detalle',
+    );
+    new NotificationsService(ctx.memory, journal).push('7654321', 'saldo', 'Aviso', 'Mensaje de prueba');
+    await journal.flush();
     expect(db.count('INSERT INTO rutabol.auditoria')).toBe(1);
-    ctx.notifications.push('7654321', 'saldo', 'Aviso', 'Mensaje de prueba');
-    await persistence.sync();
     expect(db.count('INSERT INTO rutabol.notificacion')).toBe(1);
     db.calls.length = 0;
     await persistence.sync();
@@ -241,7 +255,7 @@ describe('PersistenceService', () => {
     await persistence.hydrate();
     const { token } = await ctx.auth.loginPassenger({ id: 'estudiante@upds.edu.bo', password: '123456' });
     db.calls.length = 0;
-    const ticket = ctx.micros.createTicket(
+    const ticket = await ctx.micros.createTicket(
       { busId: '17-045', idempotencyKey: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890' }, `Bearer ${token}`,
     );
     await persistence.sync();
@@ -260,7 +274,7 @@ describe('PersistenceService', () => {
   it('una recarga pendiente se registra y luego se resuelve', async () => {
     const { ctx, db, persistence } = await setup();
     await persistence.hydrate();
-    ctx.wallet.recharge('7654321', { amount: 10, method: 'qr', idempotencyKey: 'rec-0000-0000-0000-0001' });
+    await ctx.wallet.recharge('7654321', { amount: 10, method: 'qr', idempotencyKey: 'rec-0000-0000-0000-0001' });
     db.calls.length = 0;
     await persistence.sync();
     expect(JSON.parse(db.calls.find((call) => call.sql.includes('registrar_movimiento'))!.params[0] as string))

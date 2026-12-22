@@ -7,11 +7,14 @@ import { MemoryService } from '../micros/memory.service';
 import type { Profile } from '../micros/models';
 import { booleanValue, integer, position } from '../ops/validation';
 import { AuditService } from '../shared/audit.service';
+import { serial } from '../shared/serial';
 import { StopsStore } from './stops.store';
 import type { Stop } from './stops.store';
 
 @Injectable()
 export class StopsService {
+  private readonly queue = serial();
+
   constructor(
     private readonly memory: MemoryService,
     private readonly audit: AuditService,
@@ -34,25 +37,25 @@ export class StopsService {
 
   create(actor: Profile, input: unknown) {
     const id = randomUUID();
-    return this.command(actor, 'parada.crear', id, () => {
+    return this.command(actor, 'parada.crear', id, async () => {
       const stop = this.read(id, objectBody(input));
-      this.store.stops.set(id, stop);
+      await this.store.put(stop);
       return stop;
     });
   }
 
   update(actor: Profile, id: string, input: unknown) {
-    return this.command(actor, 'parada.actualizar', id, () => {
+    return this.command(actor, 'parada.actualizar', id, async () => {
       const stop = this.read(id, objectBody(input), this.get(id));
-      this.store.stops.set(id, stop);
+      await this.store.put(stop);
       return stop;
     });
   }
 
   remove(actor: Profile, id: string) {
-    return this.command(actor, 'parada.eliminar', id, () => {
+    return this.command(actor, 'parada.eliminar', id, async () => {
       const stop = this.get(id);
-      this.store.stops.delete(id);
+      await this.store.delete(id);
       return stop;
     });
   }
@@ -106,15 +109,17 @@ export class StopsService {
       .map((stop) => ({ ...stop }));
   }
 
-  private command(actor: Profile, action: string, id: string, operation: () => Stop): Stop {
-    try {
-      const stop = operation();
-      this.audit.log(actor, action, id, 'ok', `Línea ${stop.line}: ${stop.name}`);
-      return { ...stop };
-    } catch (error) {
-      this.audit.log(actor, action, id, 'error',
-        error instanceof Error ? error.message : 'Operación inválida.');
-      throw error;
-    }
+  private command(actor: Profile, action: string, id: string, operation: () => Promise<Stop>): Promise<Stop> {
+    return this.queue(async () => {
+      try {
+        const stop = await operation();
+        this.audit.log(actor, action, id, 'ok', `Línea ${stop.line}: ${stop.name}`);
+        return { ...stop };
+      } catch (error) {
+        this.audit.log(actor, action, id, 'error',
+          error instanceof Error ? error.message : 'Operación inválida.');
+        throw error;
+      }
+    });
   }
 }

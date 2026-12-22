@@ -1,18 +1,7 @@
 import { Injectable, Optional } from '@nestjs/common';
-import { DatabaseService } from '../database/database.service';
+import { TransportRegistry } from '../transport/transport.registry';
 
 export interface Stop {
-  id: string;
-  line: string;
-  name: string;
-  reference: string;
-  lat: number;
-  lng: number;
-  order: number;
-  active: boolean;
-}
-
-interface StopRow {
   id: string;
   line: string;
   name: string;
@@ -28,74 +17,56 @@ export class StopsStore {
   readonly stops = new Map<string, Stop>();
   private readonly saved = new Map<string, string>();
 
-  constructor(@Optional() private readonly db?: DatabaseService) {}
+  constructor(@Optional() private readonly registry?: TransportRegistry) {}
 
-  /** Las paradas viven en registro_transporte.parada. */
+  /** Las paradas viven en el registro de transporte. */
   async hydrate() {
-    if (!this.db) return;
-    const { rows } = await this.db.transport.query<StopRow>(
-      `SELECT p.id_parada AS id, l.numero AS line, p.nombre AS name, p.referencia AS reference,
-              p.latitud::float8 AS lat, p.longitud::float8 AS lng, p.orden AS "order", p.activa AS active
-         FROM transporte.parada p
-         JOIN transporte.linea l ON l.id_linea = p.id_linea`,
-    );
+    if (!this.registry) return;
+    const { stops } = await this.registry.catalog();
     this.stops.clear();
     this.saved.clear();
-    for (const stop of rows) this.stops.set(stop.id, stop);
-    for (const [line, stops] of this.byLine()) this.saved.set(line, JSON.stringify(stops));
+    for (const stop of stops) this.stops.set(stop.id, stop);
+    for (const [line, group] of this.byLine(this.stops)) this.saved.set(line, JSON.stringify(group));
   }
 
-  async run() {
-    const db = this.db;
-    if (!db) return;
-    const groups = this.byLine();
+  run() {
+    return this.flush(this.stops);
+  }
+
+  /** Cambios de control: primero en el registro y solo entonces en memoria. */
+  async put(stop: Stop) {
+    await this.flush(new Map(this.stops).set(stop.id, stop));
+    this.stops.set(stop.id, stop);
+  }
+
+  async delete(id: string) {
+    const next = new Map(this.stops);
+    next.delete(id);
+    await this.flush(next);
+    this.stops.delete(id);
+  }
+
+  /** Guarda las líneas cuyas paradas difieren de lo último guardado. */
+  private async flush(stops: Map<string, Stop>) {
+    if (!this.registry) return;
+    const groups = this.byLine(stops);
     const lines = new Set([...groups.keys(), ...this.saved.keys()]);
     const changes = [...lines].flatMap((line) => {
-      const stops = groups.get(line) ?? [];
-      const print = JSON.stringify(stops);
-      return print === this.saved.get(line) ? [] : [{ line, stops, print }];
+      const group = groups.get(line) ?? [];
+      const print = JSON.stringify(group);
+      return print === this.saved.get(line) ? [] : [{ line, group, print }];
     });
     if (!changes.length) return;
-
-    await db.transport.tx(async (client) => {
-      for (const { line, stops } of changes) {
-        const found = await client.query<{ id: string }>(
-          'SELECT id_linea::text AS id FROM transporte.linea WHERE numero = $1', [line],
-        );
-        const lineId = found.rows[0]?.id;
-        if (!lineId) throw new Error(`No se encontró la línea ${line} al guardar sus paradas.`);
-
-        await client.query('DELETE FROM transporte.parada WHERE id_linea = $1', [lineId]);
-        if (stops.length) {
-          await client.query(
-            `INSERT INTO transporte.parada (id_parada, id_linea, nombre, referencia, latitud, longitud, orden, activa)
-             SELECT p.id, $1::bigint, p.name, p.reference, p.lat, p.lng, p.ord, p.active
-               FROM unnest($2::text[], $3::text[], $4::text[], $5::numeric[], $6::numeric[], $7::integer[], $8::boolean[])
-                    AS p(id, name, reference, lat, lng, ord, active)`,
-            [
-              lineId,
-              stops.map((stop) => stop.id),
-              stops.map((stop) => stop.name),
-              stops.map((stop) => stop.reference),
-              stops.map((stop) => stop.lat),
-              stops.map((stop) => stop.lng),
-              stops.map((stop) => stop.order),
-              stops.map((stop) => stop.active),
-            ],
-          );
-        }
-      }
-    });
-
-    for (const { line, stops, print } of changes) {
-      if (stops.length) this.saved.set(line, print);
+    await this.registry.saveStops(Object.fromEntries(changes.map(({ line, group }) => [line, group])));
+    for (const { line, group, print } of changes) {
+      if (group.length) this.saved.set(line, print);
       else this.saved.delete(line);
     }
   }
 
-  private byLine(): Map<string, Stop[]> {
+  private byLine(stops: Map<string, Stop>): Map<string, Stop[]> {
     const groups = new Map<string, Stop[]>();
-    for (const stop of this.stops.values()) {
+    for (const stop of stops.values()) {
       const group = groups.get(stop.line);
       if (group) group.push(stop);
       else groups.set(stop.line, [stop]);

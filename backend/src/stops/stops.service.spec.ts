@@ -3,6 +3,7 @@ import type { DatabaseService } from '../database/database.service';
 import type { Profile } from '../micros/models';
 import { fixture } from '../test-support';
 import { StopsService } from './stops.service';
+import { PgTransportRegistry } from '../transport/pg-transport.registry';
 import { StopsStore } from './stops.store';
 
 describe('Paradas', () => {
@@ -28,18 +29,18 @@ describe('Paradas', () => {
   beforeEach(async () => {
     context = fixture();
     await context.ready;
-    store = new StopsStore({} as DatabaseService);
+    store = new StopsStore();
     service = new StopsService(context.memory, context.audit, store);
   });
 
   afterEach(() => context.close());
 
-  it('crea, edita parcialmente y elimina, con auditoría', () => {
-    const created = service.create(actor, input);
+  it('crea, edita parcialmente y elimina, con auditoría', async () => {
+    const created = await service.create(actor, input);
     expect(created).toMatchObject({ ...input, active: true });
-    expect(service.update(actor, created.id, { name: 'Parada central', order: 3 }))
+    expect(await service.update(actor, created.id, { name: 'Parada central', order: 3 }))
       .toMatchObject({ id: created.id, name: 'Parada central', reference: input.reference, order: 3 });
-    expect(service.remove(actor, created.id).id).toBe(created.id);
+    expect((await service.remove(actor, created.id)).id).toBe(created.id);
     expect(service.list()).toEqual([]);
     expect(context.memory.audit.slice(-3)).toEqual([
       expect.objectContaining({ action: 'parada.crear', target: created.id, result: 'ok' }),
@@ -48,11 +49,11 @@ describe('Paradas', () => {
     ]);
   });
 
-  it('publica en orden únicamente las paradas activas de líneas activas', () => {
-    const second = service.create(actor, input);
-    const first = service.create(actor, { ...input, order: 1 });
-    service.create(actor, { ...input, order: 3, active: false });
-    const other = service.create(actor, { ...input, line: '44' });
+  it('publica en orden únicamente las paradas activas de líneas activas', async () => {
+    const second = await service.create(actor, input);
+    const first = await service.create(actor, { ...input, order: 1 });
+    await service.create(actor, { ...input, order: 3, active: false });
+    const other = await service.create(actor, { ...input, line: '44' });
     expect(service.publicList('17').map((stop) => stop.id)).toEqual([first.id, second.id]);
     expect(service.publicList()).toHaveLength(3);
     context.memory.lines.find((line) => line.id === other.line)!.active = false;
@@ -69,24 +70,24 @@ describe('Paradas', () => {
     [{ order: 1.5 }],
     [{ active: 'false' }],
     [{ name: ' ' }],
-  ])('rechaza campos inválidos (%j) y audita el error', (patch) => {
-    expect(() => service.create(actor, { ...input, ...patch })).toThrow(BadRequestException);
+  ])('rechaza campos inválidos (%j) y audita el error', async (patch) => {
+    await expect(service.create(actor, { ...input, ...patch })).rejects.toThrow(BadRequestException);
     expect(context.memory.audit.at(-1)).toMatchObject({ action: 'parada.crear', result: 'error' });
   });
 
-  it('rechaza líneas y paradas inexistentes y órdenes duplicados al mover una parada', () => {
-    expect(() => service.create(actor, { ...input, line: 'inexistente' })).toThrow(NotFoundException);
+  it('rechaza líneas y paradas inexistentes y órdenes duplicados al mover una parada', async () => {
+    await expect(service.create(actor, { ...input, line: 'inexistente' })).rejects.toThrow(NotFoundException);
     expect(() => service.publicList('inexistente')).toThrow(NotFoundException);
-    expect(() => service.remove(actor, 'inexistente')).toThrow(NotFoundException);
-    service.create(actor, input);
-    expect(() => service.create(actor, input)).toThrow(ConflictException);
-    const other = service.create(actor, { ...input, line: '44' });
-    expect(() => service.update(actor, other.id, { line: '17' })).toThrow(ConflictException);
+    await expect(service.remove(actor, 'inexistente')).rejects.toThrow(NotFoundException);
+    await service.create(actor, input);
+    await expect(service.create(actor, input)).rejects.toThrow(ConflictException);
+    const other = await service.create(actor, { ...input, line: '44' });
+    await expect(service.update(actor, other.id, { line: '17' })).rejects.toThrow(ConflictException);
     expect(service.publicList('44')).toEqual([other]);
   });
 
-  it('hidrata los datos guardados y reintenta una escritura fallida', async () => {
-    const saved = service.create(actor, input);
+  it('hidrata los datos guardados y no aplica un cambio que no se pudo escribir', async () => {
+    const saved = await service.create(actor, input);
     const query = jest.fn().mockResolvedValue({ rows: [{ ...saved }] });
     const write = jest.fn()
       .mockResolvedValueOnce({ rows: [{ id: '12' }] })
@@ -95,7 +96,7 @@ describe('Paradas', () => {
       .mockResolvedValue({ rows: [{ id: '12' }] });
     const tx = jest.fn((work: (client: { query: typeof write }) => Promise<void>) =>
       work({ query: write }));
-    const restored = new StopsStore({ transport: { query, tx } } as unknown as DatabaseService);
+    const restored = new StopsStore(new PgTransportRegistry({ transport: { query, tx } } as unknown as DatabaseService));
     const restoredService = new StopsService(context.memory, context.audit, restored);
 
     await restored.hydrate();
@@ -103,9 +104,9 @@ describe('Paradas', () => {
     await restored.run();
     expect(tx).not.toHaveBeenCalled();
 
-    restoredService.update(actor, saved.id, { active: false });
-    await expect(restored.run()).rejects.toThrow('escritura fallida');
-    await restored.run();
+    await expect(restoredService.update(actor, saved.id, { active: false })).rejects.toThrow('escritura fallida');
+    expect(restoredService.list()).toEqual([saved]);
+    await restoredService.update(actor, saved.id, { active: false });
     expect(write.mock.calls.at(-1)?.[1]).toEqual([
       '12', [saved.id], [saved.name], [saved.reference], [saved.lat], [saved.lng], [saved.order], [false],
     ]);

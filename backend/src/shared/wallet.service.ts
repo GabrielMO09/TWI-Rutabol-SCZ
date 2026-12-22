@@ -4,14 +4,17 @@ import {
   HttpException,
   Injectable,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type { OnModuleDestroy } from '@nestjs/common';
 import { MemoryService } from '../micros/memory.service';
-import type { Movement, Profile, Recharge, Wallet } from '../micros/models';
+import type { Movement, Profile, Recharge, Ticket, Wallet } from '../micros/models';
 import { idempotencyKey, money, objectBody, requiredText, roundMoney, text } from '../micros/input';
 import { AuditService } from './audit.service';
 import { demoRecharge } from './security';
+import { serial } from './serial';
+import { WalletRepository } from './wallet.repository';
 import { NotificationsService } from './notifications.service';
 
 /** Topes de ajuste manual de saldo (hallazgo #11): por operación y por día y persona de control. */
@@ -24,10 +27,14 @@ const RECHARGE_MAX = 200;
 export class WalletService implements OnModuleDestroy {
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
 
+  /** Una operación de saldo a la vez: la comprobación y el guardado no se pueden intercalar. */
+  readonly exclusive = serial();
+
   constructor(
     private readonly memory: MemoryService,
     private readonly audit: AuditService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly repository?: WalletRepository,
   ) {}
 
   private wallet(userId: string): Wallet {
@@ -45,15 +52,15 @@ export class WalletService implements OnModuleDestroy {
     return structuredClone([...(this.memory.recharges.get(userId) ?? [])].reverse());
   }
 
-  move(
-    userId: string,
-    amount: number,
-    type: Movement['type'],
-    ref: string,
-  ): Movement {
+  move(userId: string, amount: number, type: Movement['type'], ref: string): Movement {
+    return this.apply(userId, this.plan(userId, amount, type, ref));
+  }
+
+  /** Valida y arma el movimiento sin aplicarlo; si la referencia ya existe devuelve el guardado. */
+  private plan(userId: string, amount: number, type: Movement['type'], ref: string): Movement {
     const wallet = this.wallet(userId);
     const existing = wallet.movements.find((item) => item.ref === ref && item.type === type);
-    if (existing) return structuredClone(existing);
+    if (existing) return existing;
     money(amount, -1_000_000, 1_000_000);
     const balance = roundMoney(wallet.balance + amount);
     if (balance < 0) {
@@ -62,29 +69,44 @@ export class WalletService implements OnModuleDestroy {
       );
       throw new HttpException('Saldo insuficiente. Recarga tu Credicard.', 402);
     }
-    wallet.balance = balance;
-    const movement: Movement = {
-      id: this.memory.nextId('MOV'),
-      at: Date.now(),
-      type,
-      amount,
-      status: 'confirmado',
-      ref,
-      balanceAfter: balance,
+    return {
+      id: this.memory.nextId('MOV'), at: Date.now(), type, amount, status: 'confirmado', ref, balanceAfter: balance,
     };
-    wallet.movements.push(movement);
-    this.memory.events.emit();
+  }
+
+  private apply(userId: string, movement: Movement): Movement {
+    const wallet = this.wallet(userId);
+    if (!wallet.movements.includes(movement)) {
+      wallet.balance = roundMoney(wallet.balance + movement.amount);
+      movement.balanceAfter = wallet.balance;
+      wallet.movements.push(movement);
+      this.memory.events.emit();
+    }
     return structuredClone(movement);
   }
 
-  debitFare(userId: string, amount: number, ref: string): Movement {
+  /** Cobro del pasaje: se llama dentro de `exclusive`. */
+  async debitFare(userId: string, amount: number, ref: string, ticket?: Ticket): Promise<Movement> {
     if (this.wallet(userId).status === 'bloqueada') {
       throw new ForbiddenException('Tu Credicard está bloqueada.');
     }
-    return this.move(userId, -amount, 'pasaje', ref);
+    const movement = this.plan(userId, -amount, 'pasaje', ref);
+    await this.repository?.saveMovement(userId, this.wallet(userId), movement, { ticket });
+    return this.apply(userId, movement);
   }
 
-  recharge(userId: string, input: unknown): Recharge {
+  /** Devuelve un pasaje rechazado, una sola vez. Se llama dentro de `exclusive`. */
+  async refundFare(userId: string, ticket: Ticket): Promise<void> {
+    const movement = this.plan(userId, ticket.fare, 'devolucion', `rechazo:${ticket.id}`);
+    await this.repository?.saveMovement(userId, this.wallet(userId), movement, { ticket });
+    this.apply(userId, movement);
+  }
+
+  recharge(userId: string, input: unknown): Promise<Recharge> {
+    return this.exclusive(() => this.startRecharge(userId, input));
+  }
+
+  private async startRecharge(userId: string, input: unknown): Promise<Recharge> {
     // Sin pasarela de pago real, settle() acreditaría saldo gratis: la ruta queda cerrada salvo ENABLE_DEMO_RECHARGE=true.
     if (!demoRecharge()) {
       throw new ServiceUnavailableException('Las recargas aún no están habilitadas.');
@@ -114,9 +136,7 @@ export class WalletService implements OnModuleDestroy {
       status: 'pendiente',
       idempotencyKey: key,
     };
-    items.push(recharge);
-    this.memory.recharges.set(userId, items);
-    wallet.movements.push({
+    const movement: Movement = {
       id: this.memory.nextId('MOV'),
       at: recharge.at,
       type: 'recarga',
@@ -124,26 +144,38 @@ export class WalletService implements OnModuleDestroy {
       status: 'pendiente',
       ref: recharge.id,
       balanceAfter: wallet.balance,
-    });
+    };
+    await this.repository?.saveMovement(userId, wallet, movement, { recharge });
+    items.push(recharge);
+    this.memory.recharges.set(userId, items);
+    wallet.movements.push(movement);
 
-    const timer = setTimeout(() => {
-      this.timers.delete(timer);
-      this.settle(userId, recharge.id);
-    }, 2000);
-    timer.unref();
-    this.timers.add(timer);
+    this.settleLater(userId, recharge.id, 2000);
     this.memory.events.emit();
     return { ...recharge };
   }
 
-  private settle(userId: string, rechargeId: string): void {
+  private settleLater(userId: string, rechargeId: string, delay: number): void {
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      // Si la base falla, la recarga sigue pendiente y se vuelve a intentar.
+      this.exclusive(() => this.settle(userId, rechargeId))
+        .catch(() => this.settleLater(userId, rechargeId, 10_000));
+    }, delay);
+    timer.unref();
+    this.timers.add(timer);
+  }
+
+  private async settle(userId: string, rechargeId: string): Promise<void> {
     const recharge = this.memory.recharges.get(userId)?.find((item) => item.id === rechargeId);
     if (!recharge || recharge.status !== 'pendiente') return;
     const wallet = this.wallet(userId);
     const movement = wallet.movements.find((item) => item.ref === recharge.id)!;
     const failed = Math.round(recharge.amount * 100) % 100 === 99;
+    const note = failed ? 'El proveedor rechazó la recarga de demostración.' : undefined;
+    await this.repository?.resolveRecharge(recharge.id, failed ? 'rechazado' : 'confirmado', note);
     recharge.status = failed ? 'fallida' : 'confirmada';
-    recharge.note = failed ? 'El proveedor rechazó la recarga de demostración.' : undefined;
+    recharge.note = note;
     movement.status = failed ? 'rechazado' : 'confirmado';
     if (!failed) wallet.balance = roundMoney(wallet.balance + recharge.amount);
     movement.balanceAfter = wallet.balance;
@@ -158,24 +190,33 @@ export class WalletService implements OnModuleDestroy {
     this.memory.events.emit();
   }
 
-  setBlocked(userId: string, blocked: boolean): Wallet {
-    this.wallet(userId).status = blocked ? 'bloqueada' : 'activa';
+  setBlocked(userId: string, blocked: boolean): Promise<Wallet> {
+    return this.exclusive(() => this.changeCard(userId, { status: blocked ? 'bloqueada' : 'activa' }));
+  }
+
+  linkPhysical(userId: string, input: unknown): Promise<Wallet> {
+    return this.exclusive(async () => {
+      const card = text(objectBody(input).cardNumber);
+      if (!/^\d{16}$/.test(card)) {
+        throw new BadRequestException('La tarjeta física debe tener 16 dígitos.');
+      }
+      return this.changeCard(userId, { physicalLinked: card.slice(-4) });
+    });
+  }
+
+  private async changeCard(userId: string, change: Partial<Wallet>): Promise<Wallet> {
+    const wallet = this.wallet(userId);
+    await this.repository?.saveCard(userId, { ...wallet, ...change });
+    Object.assign(wallet, change);
     this.memory.events.emit();
     return this.get(userId);
   }
 
-  linkPhysical(userId: string, input: unknown): Wallet {
-    const body = objectBody(input);
-    const card = text(body.cardNumber);
-    if (!/^\d{16}$/.test(card)) {
-      throw new BadRequestException('La tarjeta física debe tener 16 dígitos.');
-    }
-    this.wallet(userId).physicalLinked = card.slice(-4);
-    this.memory.events.emit();
-    return this.get(userId);
+  adjust(actor: Profile, input: unknown): Promise<Wallet> {
+    return this.exclusive(() => this.adjustBalance(actor, input));
   }
 
-  adjust(actor: Profile, input: unknown): Wallet {
+  private async adjustBalance(actor: Profile, input: unknown): Promise<Wallet> {
     let userId = '';
     try {
       const body = objectBody(input);
@@ -191,7 +232,9 @@ export class WalletService implements OnModuleDestroy {
       if (today + Math.abs(amount) > ADJUST_DAILY_MAX) {
         throw new BadRequestException(`Superaste el límite diario de ajustes (Bs ${ADJUST_DAILY_MAX}).`);
       }
-      this.move(userId, amount, 'ajuste', this.memory.nextId('AJ'));
+      const movement = this.plan(userId, amount, 'ajuste', this.memory.nextId('AJ'));
+      await this.repository?.saveMovement(userId, this.wallet(userId), movement);
+      this.apply(userId, movement);
       this.audit.log(actor, 'wallet.ajustar', userId, 'ok', `${amount}: ${reason}`);
       this.notifications.push(
         userId, 'ajuste', 'Ajuste de saldo',

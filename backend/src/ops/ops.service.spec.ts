@@ -17,7 +17,7 @@ describe('Jornada, ocupación, incidentes y pases', () => {
     jest.restoreAllMocks();
   });
 
-  it('retira al finalizar jornada y conserva la unidad stale en world a los 30 segundos', () => {
+  it('retira al finalizar jornada y conserva la unidad stale en world a los 30 segundos', async () => {
     const now = Date.now();
     jest.spyOn(Date, 'now').mockReturnValue(now);
     context.ops.location('17-045', { lat: -17.7834, lng: -63.1821 }, driver);
@@ -39,7 +39,7 @@ describe('Jornada, ocupación, incidentes y pases', () => {
     expect(context.ops.jornada(driver)).toMatchObject({ onDuty: true, busId: '17-045' });
   });
 
-  it('no publica la posición GPS real de una unidad fuera de jornada', () => {
+  it('no publica la posición GPS real de una unidad fuera de jornada', async () => {
     context.ops.location('17-045', { lat: -17.7001, lng: -63.1001 }, driver);
     context.ops.setJornada(false, driver);
     const bus = context.publicService.world().buses.find((item) => item.id === '17-045')!;
@@ -47,7 +47,7 @@ describe('Jornada, ocupación, incidentes y pases', () => {
     expect(context.micros.findMicroById('17-045').pos).toEqual(bus.pos);
   });
 
-  it('corrige ocupación, valida límites, audita y retira la alerta al bajar', () => {
+  it('corrige ocupación, valida límites, audita y retira la alerta al bajar', async () => {
     expect(() => context.ops.correct('17-045', { occupancy: -1, reason: 'Conteo manual' }, driver))
       .toThrow();
     expect(() => context.ops.correct('17-045', { occupancy: 61, reason: 'Conteo manual' }, driver))
@@ -72,9 +72,9 @@ describe('Jornada, ocupación, incidentes y pases', () => {
       item.action === 'ocupacion.corregir' && item.result === 'ok')).toBe(true);
   });
 
-  it('cobra efectivo con tarifa del servidor, sin wallet ni solicitud adicional', () => {
+  it('cobra efectivo con tarifa del servidor, sin wallet ni solicitud adicional', async () => {
     const actor = context.accreditation.profile('control@rutabol.bo');
-    context.fares.update(actor, { escolar: 1.5, reason: 'Nueva tarifa escolar' });
+    await context.fares.update(actor, { escolar: 1.5, reason: 'Nueva tarifa escolar' });
     const before = context.memory.reqs.length;
     // Sin credencial acreditada no hay tarifa preferencial; con la del estudiante aprobado, sí.
     expect(() => context.ops.cash('17-045', { category: 'escolar' }, driver)).toThrow('credencial');
@@ -99,7 +99,7 @@ describe('Jornada, ocupación, incidentes y pases', () => {
     const passenger = `Bearer ${(await context.auth.loginPassenger({
       id: '7654321', password: '123456',
     })).token}`;
-    context.micros.createTicket({ busId: '17-045', idempotencyKey: 'incidente' }, passenger);
+    await context.micros.createTicket({ busId: '17-045', idempotencyKey: 'incidente' }, passenger);
     const incident = context.ops.reportIncident({
       type: 'falla-mecanica', description: 'Falla en el motor de la unidad',
     }, driver);
@@ -113,8 +113,8 @@ describe('Jornada, ocupación, incidentes y pases', () => {
       item.kind === 'incidente')).toBe(true);
     expect(() => context.micros.resolveEmergency('17-045', driver)).toThrow();
     const actor = context.accreditation.profile('control@rutabol.bo');
-    context.ops.updateIncident(actor, incident.id, { status: 'en-atencion' });
-    const resolved = context.ops.updateIncident(actor, incident.id, { status: 'resuelto' });
+    await context.ops.updateIncident(actor, incident.id, { status: 'en-atencion' });
+    const resolved = await context.ops.updateIncident(actor, incident.id, { status: 'resuelto' });
     expect(resolved.history.map((item) => item.status))
       .toEqual(['reportado', 'en-atencion', 'resuelto']);
     expect(context.publicService.incidents()).toHaveLength(0);
@@ -126,7 +126,7 @@ describe('Jornada, ocupación, incidentes y pases', () => {
     // RF-17: otra línea se rechaza; el rescate es una unidad de la misma línea.
     expect(() => context.micros.emergencyTransfer('17-045', { rescueId: '44-057' }, driver))
       .toThrow('misma línea');
-    context.control.createDriver(context.accreditation.profile('control@rutabol.bo'), {
+    await context.control.createDriver(context.accreditation.profile('control@rutabol.bo'), {
       name: 'Chofer Rescate', line: '17', internal: '078', pin: '4321',
     });
     const transfer = context.micros.emergencyTransfer('17-045', { rescueId: '17-078' }, driver);
@@ -146,7 +146,7 @@ describe('Jornada, ocupación, incidentes y pases', () => {
     expect(() => context.ops.redeem({ code: expired.code }, rescue)).toThrow();
   });
 
-  it('devuelve el estado privado únicamente del bus del conductor y los últimos 20 eventos', () => {
+  it('devuelve el estado privado únicamente del bus del conductor y los últimos 20 eventos', async () => {
     for (let index = 0; index < 25; index += 1) {
       context.ops.correct('17-045', {
         occupancy: index % 20, reason: 'Verificación manual',

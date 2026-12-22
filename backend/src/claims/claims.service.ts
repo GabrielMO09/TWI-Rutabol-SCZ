@@ -1,21 +1,34 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { MemoryService } from '../micros/memory.service';
 import type { Claim, Profile } from '../micros/models';
 import { imageData, money, objectBody, requiredText } from '../micros/input';
 import { WalletService } from '../shared/wallet.service';
 import { AuditService } from '../shared/audit.service';
 import { NotificationsService } from '../shared/notifications.service';
+import { ClaimRepository } from '../shared/claim.repository';
+import { serial } from '../shared/serial';
 
 @Injectable()
 export class ClaimsService {
+  private readonly queue = serial();
+
   constructor(
     private readonly memory: MemoryService,
     private readonly wallet: WalletService,
     private readonly audit: AuditService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly repository?: ClaimRepository,
   ) {}
 
-  create(actor: Profile, input: unknown): Claim {
+  create(actor: Profile, input: unknown): Promise<Claim> {
+    return this.queue(() => this.add(actor, input));
+  }
+
+  update(actor: Profile, id: string, input: unknown): Promise<Claim> {
+    return this.queue(() => this.change(actor, id, input));
+  }
+
+  private async add(actor: Profile, input: unknown): Promise<Claim> {
     const body = objectBody(input);
     const openClaims = this.memory.claims.filter((claim) =>
       claim.userId === actor.userId &&
@@ -59,6 +72,7 @@ export class ClaimsService {
       status: 'recibido', at: now, updatedAt: now,
       history: [{ at: now, status: 'recibido', by: actor.userId }],
     };
+    await this.repository?.save(claim);
     this.memory.claims.push(claim);
     this.memory.events.emit();
     return structuredClone(claim);
@@ -70,7 +84,7 @@ export class ClaimsService {
       .slice().reverse());
   }
 
-  update(actor: Profile, id: string, input: unknown): Claim {
+  private async change(actor: Profile, id: string, input: unknown): Promise<Claim> {
     try {
       const item = this.memory.claims.find((claim) => claim.id === id);
       if (!item) throw new NotFoundException('Reclamo no encontrado.');
@@ -91,17 +105,18 @@ export class ClaimsService {
       if (item.status === status && item.response === response && refund === previous) {
         return structuredClone(item);
       }
-      if (refund > previous) {
-        this.wallet.move(item.userId, refund - previous, 'devolucion', `reclamo:${id}:${refund}`);
-      }
-      item.status = status;
-      item.response = response;
-      item.refund = refund;
-      item.updatedAt = Date.now();
-      item.history.push({
-        at: item.updatedAt, status, by: actor.userId,
-        ...(response ? { note: response } : {}),
-      });
+      const at = Date.now();
+      const next: Claim = {
+        ...item, status, response, refund, updatedAt: at,
+        history: [...item.history, { at, status, by: actor.userId, ...(response ? { note: response } : {}) }],
+      };
+      // A centavos: la base y la billetera deben registrar exactamente el mismo importe.
+      const credit = refund > previous
+        ? { ref: `reclamo:${id}:${refund}`, amount: Math.round((refund - previous) * 100) / 100 } : undefined;
+      if (credit) this.wallet.get(item.userId);
+      await this.repository?.save(next, credit);
+      if (credit) this.wallet.move(item.userId, credit.amount, 'devolucion', credit.ref);
+      Object.assign(item, next);
       this.audit.log(actor, 'reclamo.actualizar', id, 'ok',
         `${status}; devolución acumulada: Bs ${refund.toFixed(2)}. ${response ?? ''}`);
       this.notifications.push(item.userId, 'reclamo', 'Reclamo actualizado',

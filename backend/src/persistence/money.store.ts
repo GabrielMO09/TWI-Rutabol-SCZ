@@ -1,16 +1,13 @@
 import type { DatabaseService } from '../database/database.service';
 import { maskCode } from '../micros/input';
 import type { MemoryService } from '../micros/memory.service';
+import { ensureCard, round, writeMovement, writeTicket } from './money.sql';
 import type {
   Category, LedgerEntry, Movement, Pass, Recharge, Ticket, Wallet,
 } from '../micros/models';
 
-const round = (value: number) => Math.round(value * 100) / 100;
 const TICKET_FROM_DB: Record<string, Ticket['status']> = {
   pagado: 'pagado', abordado: 'abordado', rechazado: 'rechazado', pase_temporal: 'pase-temporal',
-};
-const TICKET_TO_DB: Record<Ticket['status'], string> = {
-  pagado: 'pagado', abordado: 'abordado', rechazado: 'rechazado', 'pase-temporal': 'pase_temporal',
 };
 const RECHARGE_FROM_MOVEMENT: Record<Movement['status'], Recharge['status']> = {
   confirmado: 'confirmada', pendiente: 'pendiente', rechazado: 'fallida',
@@ -232,22 +229,7 @@ export class MoneyStore {
       for (const [userId, wallet] of this.memory.wallets) {
         const print = this.cardPrint(wallet);
         if (!this.cards.has(userId)) {
-          await client.query(
-            `INSERT INTO rutabol.tarjeta_credicard(id_usuario,identificador,estado,tarjeta_fisica)
-             SELECT id_usuario,$2,$3,$4 FROM rutabol.usuario WHERE identificador=$1
-             ON CONFLICT (identificador) DO NOTHING`,
-            [userId, wallet.cardNumber, wallet.status, wallet.physicalLinked ?? null],
-          );
-          // Saldo con el que ya contaba la cuenta (demostración): se registra como apertura.
-          const confirmed = wallet.movements
-            .filter((item) => item.status === 'confirmado').reduce((sum, item) => sum + item.amount, 0);
-          const opening = round(wallet.balance - confirmed);
-          if (opening > 0) {
-            await this.move(client, userId, {
-              ref: `apertura:${wallet.cardNumber}`, tipo: 'ajuste', monto: opening, estado: 'confirmado',
-              motivo: 'Saldo inicial', fecha: Date.now(),
-            });
-          }
+          await ensureCard(client, userId, wallet);
           saved.push(() => this.cards.set(userId, print));
         } else if (this.cards.get(userId) !== print) {
           await client.query(
@@ -263,7 +245,7 @@ export class MoneyStore {
           if (known === undefined) {
             const recharge = movement.type === 'recarga'
               ? this.memory.recharges.get(userId)?.find((item) => item.id === movement.ref) : undefined;
-            await this.move(client, userId, {
+            await writeMovement(client, userId, {
               ref: movement.ref, tipo: movement.type, monto: movement.amount, estado: movement.status,
               fecha: movement.at, canal: recharge?.method, clave_cliente: recharge?.idempotencyKey,
               nota: recharge?.note,
@@ -280,13 +262,6 @@ export class MoneyStore {
     }, saved);
   }
 
-  private move(
-    client: { query: (sql: string, params: unknown[]) => Promise<unknown> }, userId: string,
-    data: Record<string, unknown>,
-  ) {
-    return client.query('SELECT rutabol.registrar_movimiento($1::jsonb)', [JSON.stringify({ usuario: userId, ...data })]);
-  }
-
   /** Pasajes, pases y trasbordos (después de las tarjetas: un pasaje necesita la tarjeta del pasajero). */
   async runTickets() {
     const tickets = this.memory.tickets.filter((item) => this.tickets.get(item.id) !== this.ticketPrint(item));
@@ -296,15 +271,7 @@ export class MoneyStore {
     const saved: (() => void)[] = [];
     await this.tx(async (client) => {
       for (const ticket of tickets) {
-        const [destLine, ...rest] = ticket.transferredTo?.split('-') ?? [];
-        await client.query('SELECT rutabol.registrar_ticket($1::jsonb)', [JSON.stringify({
-          ref: ticket.id, usuario: this.memory.ticketOwners.get(ticket.id) ?? null, linea: ticket.line,
-          interno: ticket.internal, metodo: ticket.method === 'Efectivo' ? 'efectivo' : 'credicard',
-          monto: ticket.fare, categoria: ticket.category, razon: ticket.fareReason,
-          comprobante: ticket.receiptNo, clave_cliente: ticket.idempotencyKey ?? null, fecha: ticket.at,
-          estado_abordaje: TICKET_TO_DB[ticket.status], codigo_pase: ticket.passCode ?? null,
-          linea_destino: destLine ?? null, interno_destino: rest.join('-') || null,
-        })]);
+        await writeTicket(client, ticket, this.memory.ticketOwners.get(ticket.id) ?? null);
       }
       for (const pass of passes) {
         await client.query(

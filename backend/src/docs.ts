@@ -77,10 +77,21 @@ export const ROUTES = [
   ['GET', '/api/control/fares', 'control'],
   ['PATCH', '/api/control/fares', 'control'],
   ['GET', '/api/control/audit', 'control'],
+  ['GET', '/api/control/academic-students', 'control'],
   ['GET', '/api/control/accreditations', 'control'],
   ['POST', '/api/control/accreditations/:id/decision', 'control'],
   ['POST', '/api/control/wallet/adjust', 'control'],
   ['GET', '/api/control/reports', 'control'],
+  ['GET', '/api/public/stops', 'visitante'],
+  ['GET', '/api/public/institutions', 'visitante'],
+  ['GET', '/api/health/db', 'visitante'],
+  ['GET', '/api/control/stops', 'control'],
+  ['POST', '/api/control/stops', 'control'],
+  ['PATCH', '/api/control/stops/:id', 'control'],
+  ['DELETE', '/api/control/stops/:id', 'control'],
+  ['GET', '/api/control/institutions', 'control'],
+  ['POST', '/api/control/institutions', 'control'],
+  ['PATCH', '/api/control/institutions', 'control'],
 ].map(([method, path, role]) => ({ method, path, role }));
 
 @Controller('api')

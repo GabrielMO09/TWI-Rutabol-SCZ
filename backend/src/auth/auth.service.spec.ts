@@ -106,7 +106,7 @@ describe('AuthService', () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0].current).toBe(true);
     expect(sessions[0]).not.toHaveProperty('token');
-    const refreshed = context.auth.refresh(bearer);
+    const refreshed = await context.auth.refresh(bearer);
     expect(() => context.auth.resolve(bearer)).toThrow(UnauthorizedException);
     const nextBearer = `Bearer ${refreshed.token}`;
     const current = context.auth.sessions(nextBearer)[0];
@@ -137,7 +137,7 @@ describe('AuthService', () => {
   it('actualiza perfil y contraseña sin aceptar cambios de rol', async () => {
     const login = await context.auth.loginPassenger({ id: '7654321', password: '123456' });
     const bearer = `Bearer ${login.token}`;
-    expect(context.auth.updateProfile({
+    expect(await context.auth.updateProfile({
       name: 'Ana Pérez', role: 'control',
     }, bearer)).toMatchObject({ name: 'Ana Pérez', role: 'pasajero' });
     await expect(context.auth.changePassword({

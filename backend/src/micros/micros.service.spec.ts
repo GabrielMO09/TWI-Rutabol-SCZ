@@ -22,7 +22,7 @@ describe('MicrosService', () => {
     jest.restoreAllMocks();
   });
 
-  it('lista las unidades y rechaza identificadores inexistentes', () => {
+  it('lista las unidades y rechaza identificadores inexistentes', async () => {
     expect(context.micros.listMicros()).toHaveLength(15);
     expect(context.micros.findMicroById('17-045')).toMatchObject({
       max: 25, occupancy: 12, progress: 0.3, onDuty: true, source: 'simulado',
@@ -30,10 +30,10 @@ describe('MicrosService', () => {
     expect(() => context.micros.findMicroById('inexistente')).toThrow(NotFoundException);
   });
 
-  it('crea un ticket idempotente con débito único y un solo evento de abordaje', () => {
+  it('crea un ticket idempotente con débito único y un solo evento de abordaje', async () => {
     const body = { busId: '17-045', idempotencyKey: 'ticket-1', fare: 0 };
-    const first = context.micros.createTicket(body, passenger);
-    expect(context.micros.createTicket(body, passenger)).toEqual(first);
+    const first = await context.micros.createTicket(body, passenger);
+    expect(await context.micros.createTicket(body, passenger)).toEqual(first);
     expect(first).toMatchObject({
       fare: 1, category: 'universitario', method: 'Credicard',
       fareReason: 'Tarifa universitaria vigente',
@@ -44,24 +44,24 @@ describe('MicrosService', () => {
     const requests = context.memory.reqs.filter((item) => item.ticketId === first.id);
     expect(requests).toHaveLength(1);
     expect(requests[0].code).not.toBe('estudiante@upds.edu.bo');
-    context.micros.decide(requests[0].id, { accept: true }, driver);
+    await context.micros.decide(requests[0].id, { accept: true }, driver);
     expect(context.micros.findMicroById('17-045').occupancy).toBe(13);
     expect(context.micros.myTickets(passenger)[0].status).toBe('abordado');
-    expect(() => context.micros.decide(requests[0].id, { accept: true }, driver)).toThrow();
+    await expect(context.micros.decide(requests[0].id, { accept: true }, driver)).rejects.toThrow();
     expect(context.memory.occupancyEvents).toHaveLength(1);
   });
 
-  it('reserva cupos y no debita cuando falta saldo o la unidad está llena', () => {
+  it('reserva cupos y no debita cuando falta saldo o la unidad está llena', async () => {
     const bus = context.memory.buses[0];
     bus.occupancy = 22;
-    expect(() => context.micros.createTicket({
+    await expect(context.micros.createTicket({
       busId: bus.id, idempotencyKey: 'lleno',
-    }, passenger)).toThrow('La unidad está llena. Elige otro micro.');
+    }, passenger)).rejects.toThrow('La unidad está llena. Elige otro micro.');
     bus.occupancy = 12;
     context.memory.wallets.get('estudiante@upds.edu.bo')!.balance = 0;
-    expect(() => context.micros.createTicket({
+    await expect(context.micros.createTicket({
       busId: bus.id, idempotencyKey: 'sin-saldo',
-    }, passenger)).toThrow('Saldo insuficiente. Recarga tu Credicard.');
+    }, passenger)).rejects.toThrow('Saldo insuficiente. Recarga tu Credicard.');
     expect(context.memory.tickets).toHaveLength(0);
   });
 
@@ -69,35 +69,35 @@ describe('MicrosService', () => {
     const lucia = `Bearer ${(await context.auth.loginPassenger({
       id: 'lucia.vaca@upds.edu.bo', password: '123456',
     })).token}`;
-    expect(context.micros.createTicket({
+    expect(await context.micros.createTicket({
       busId: '17-045', idempotencyKey: 'lucia',
     }, lucia)).toMatchObject({
       fare: 3.5, category: 'general', fareReason: 'Acreditación pendiente: tarifa general',
     });
   });
 
-  it('protege unidad y aforo, y mantiene el rechazo de solicitudes', () => {
+  it('protege unidad y aforo, y mantiene el rechazo de solicitudes', async () => {
     expect(() => context.micros.disembark('44-057', driver)).toThrow(ForbiddenException);
     expect(() => context.micros.disembark('17-045', passenger)).toThrow(ForbiddenException);
     expect(() => context.micros.setMax('17-045', { max: 17 }, driver)).toThrow(
       'El aforo debe estar entre 18 y 25 pasajeros.',
     );
-    const ticket = context.micros.createTicket({
+    const ticket = await context.micros.createTicket({
       busId: '17-045', idempotencyKey: 'rechazar',
     }, passenger);
     const req = context.memory.reqs.find((item) => item.ticketId === ticket.id)!;
-    context.micros.decide(req.id, { accept: false }, driver);
+    await context.micros.decide(req.id, { accept: false }, driver);
     expect(context.micros.myTickets(passenger)[0].status).toBe('rechazado');
     expect(context.memory.buses[0].occupancy).toBe(12);
     expect(context.memory.occupancyEvents).toHaveLength(0);
   });
 
-  it('traslada en emergencia con pases, alerta de aforo y sin segundo débito', () => {
-    const ticket = context.micros.createTicket({
+  it('traslada en emergencia con pases, alerta de aforo y sin segundo débito', async () => {
+    const ticket = await context.micros.createTicket({
       busId: '17-045', idempotencyKey: 'emergencia',
     }, passenger);
     const req = context.memory.reqs.find((item) => item.ticketId === ticket.id)!;
-    context.micros.decide(req.id, { accept: true }, driver);
+    await context.micros.decide(req.id, { accept: true }, driver);
     context.micros.emergency('17-045', driver);
     const result = context.micros.emergencyTransfer('17-045', { rescueId: '17-078' }, driver);
     expect(result.passengers).toBe(3);
@@ -105,7 +105,7 @@ describe('MicrosService', () => {
     expect(context.micros.myTickets(passenger)[0]).toMatchObject({
       status: 'pase-temporal', transferredTo: '17-078', passCode: result.passes[0].code,
     });
-    const continued = context.micros.createTicket({
+    const continued = await context.micros.createTicket({
       busId: '17-078', idempotencyKey: 'continuacion',
     }, passenger);
     expect(continued.id).toBe(ticket.id);

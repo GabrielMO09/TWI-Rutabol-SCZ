@@ -146,12 +146,19 @@ export class MemoryService implements OnModuleInit, OnModuleDestroy {
       ['72', '096', 18, 9, 0.65, '2358-NOP'],
       ['85', '108', 25, 18, 0.4, '2359-OPQ'],
     ];
+    // Fuera de las líneas 17, 44 y 11, las demás son inventadas para la demostración.
+    if (!demoSeed()) {
+      const official = new Set(['17', '44', '11']);
+      this.lines.splice(0, this.lines.length, ...this.lines.filter((line) => official.has(line.id)));
+      seeds.splice(0, seeds.length, ...seeds.filter(([line]) => official.has(line)));
+    }
+    const demo = demoSeed();
     this.buses = seeds.map(([line, internal, max, occupancy, progress, plate]) => ({
-      id: `${line}-${internal}`, line, internal, max, occupancy, progress, plate,
+      id: `${line}-${internal}`, line, internal, max, occupancy: demo ? occupancy : 0, progress, plate,
       direction: progress < 0.5 ? 'ida' : 'vuelta',
       pos: interpolate(this.lines.find((item) => item.id === line)!.waypoints, progress),
       source: 'simulado', lastSeen: now, stale: false,
-      onDuty: true, startedAt: now, status: 'activo', active: true,
+      onDuty: demo, ...(demo ? { startedAt: now } : {}), status: 'activo', active: true,
     }));
 
     const passengers: [string, string, NonNullable<Profile['category']>, number][] = [
@@ -217,6 +224,19 @@ export class MemoryService implements OnModuleInit, OnModuleDestroy {
       this.notifications.set(profile.userId, []);
     }
     return user;
+  }
+
+  /** Asientos de pagos que se están guardando, por unidad. */
+  private readonly holds = new Map<string, number>();
+
+  holdSeat(busId: string): () => void {
+    this.holds.set(busId, (this.holds.get(busId) ?? 0) + 1);
+    return () => { this.holds.set(busId, this.holds.get(busId)! - 1); };
+  }
+
+  /** Asientos comprometidos: solicitudes sin decidir y pagos en curso. */
+  pendingSeats(busId: string): number {
+    return this.reqs.filter((req) => req.busId === busId).length + (this.holds.get(busId) ?? 0);
   }
 
   nextId(prefix: string): string {
@@ -311,7 +331,7 @@ export class MemoryService implements OnModuleInit, OnModuleDestroy {
         bus.lastSeen = now;
         if (bus.status === 'activo') {
           bus.progress = (bus.progress + 0.003) % 1;
-          if (!drivenBuses.has(bus.id) && Math.random() < 0.25) {
+          if (demoSeed() && !drivenBuses.has(bus.id) && Math.random() < 0.25) {
             const pending = this.reqs.filter((req) => req.busId === bus.id).length;
             const change = Math.random() < 0.5 ? -1 : 1;
             if (change < 0) {

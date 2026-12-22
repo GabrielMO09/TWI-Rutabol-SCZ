@@ -1,5 +1,5 @@
 import {
-  BadRequestException, ConflictException, Injectable, NotFoundException,
+  BadRequestException, ConflictException, Injectable, NotFoundException, Optional,
 } from '@nestjs/common';
 import { MemoryService } from '../micros/memory.service';
 import type { Bus, Line, Profile } from '../micros/models';
@@ -9,6 +9,10 @@ import { AuditService } from '../shared/audit.service';
 import { NotificationsService } from '../shared/notifications.service';
 import { hashPassword } from '../shared/security';
 import { interpolate } from '../shared/geo';
+import { serial } from '../shared/serial';
+import { DriverRepository } from '../shared/operative.repository';
+import { UserRepository } from '../shared/user.repository';
+import { TransportRegistry } from '../transport/transport.registry';
 import { booleanValue, integer, waypoints } from '../ops/validation';
 import { syncCapacity } from '../ops/occupancy';
 import { ticketTotals } from './reports.service';
@@ -28,11 +32,16 @@ export const HEALTH_IDS = [
 
 @Injectable()
 export class ControlService {
+  private readonly queue = serial();
+
   constructor(
     private readonly memory: MemoryService,
     private readonly accreditation: AccreditationService,
     private readonly audit: AuditService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly registry?: TransportRegistry,
+    @Optional() private readonly driverRepository?: DriverRepository,
+    @Optional() private readonly userRepository?: UserRepository,
   ) {}
 
   private command<T>(actor: Profile, action: string, target: string, operation: () => T): T {
@@ -46,6 +55,22 @@ export class ControlService {
         error instanceof Error ? error.message : 'Operación inválida.');
       throw error;
     }
+  }
+
+  /** Cambios que se guardan fuera antes de aplicarse: de uno en uno. */
+  private catalogCommand<T>(actor: Profile, action: string, target: string, operation: () => Promise<T>): Promise<T> {
+    return this.queue(async () => {
+      try {
+        const result = await operation();
+        this.audit.log(actor, action, target, 'ok', 'Operación completada.');
+        this.memory.events.emit();
+        return structuredClone(result);
+      } catch (error) {
+        this.audit.log(actor, action, target, 'error',
+          error instanceof Error ? error.message : 'Operación inválida.');
+        throw error;
+      }
+    });
   }
 
   private bus(id: string): Bus {
@@ -110,7 +135,7 @@ export class ControlService {
   }
 
   setUserStatus(actor: Profile, id: string, input: unknown) {
-    return this.command(actor, 'usuario.estado', id, () => {
+    return this.catalogCommand(actor, 'usuario.estado', id, async () => {
       const user = this.memory.users.get(id);
       if (!user) throw new NotFoundException('Usuario no encontrado.');
       const status = objectBody(input).status;
@@ -120,13 +145,19 @@ export class ControlService {
       if (id === actor.userId && status === 'suspendido') {
         throw new BadRequestException('No puedes suspender tu propia cuenta.');
       }
+      const suspended = status === 'suspendido';
+      if (user.profile.role === 'chofer') {
+        await this.driverRepository?.update({ ...user.profile, status }, await user.secret, suspended);
+      } else {
+        await this.userRepository?.update(id, { status }, suspended);
+      }
       user.profile.status = status;
       if (status === 'suspendido') {
         for (const [token, session] of this.memory.sessions) {
           if (session.userId === id) this.memory.sessions.delete(token);
         }
         if (user.profile.role === 'chofer' && user.profile.busId) {
-          this.bus(user.profile.busId).onDuty = false;
+          this.endShift(actor, this.bus(user.profile.busId));
         }
       }
       this.notifications.push(id, 'cuenta', 'Estado de tu cuenta',
@@ -139,8 +170,8 @@ export class ControlService {
     return structuredClone(this.memory.lines);
   }
 
-  createLine(actor: Profile, input: unknown): Line {
-    return this.command(actor, 'linea.crear', 'líneas', () => {
+  createLine(actor: Profile, input: unknown): Promise<Line> {
+    return this.catalogCommand(actor, 'linea.crear', 'líneas', async () => {
       const body = objectBody(input);
       const id = this.identifier(body.id, 'La línea');
       if (this.memory.lines.some((line) => line.id === id)) {
@@ -150,13 +181,14 @@ export class ControlService {
         id, name: requiredText(body.name, 'El nombre', 2, 150),
         waypoints: waypoints(body.waypoints), active: true,
       };
+      await this.registry?.saveLine(line);
       this.memory.lines.push(line);
       return line;
     });
   }
 
-  updateLine(actor: Profile, id: string, input: unknown): Line {
-    return this.command(actor, 'linea.actualizar', id, () => {
+  updateLine(actor: Profile, id: string, input: unknown): Promise<Line> {
+    return this.catalogCommand(actor, 'linea.actualizar', id, async () => {
       const line = this.line(id);
       const body = objectBody(input);
       const next: Line = {
@@ -165,9 +197,10 @@ export class ControlService {
         waypoints: body.waypoints === undefined ? line.waypoints : waypoints(body.waypoints),
         active: body.active === undefined ? line.active : booleanValue(body.active),
       };
+      await this.registry?.saveLine(next);
       Object.assign(line, next);
       for (const bus of this.memory.buses.filter((item) => item.line === id)) {
-        if (!line.active) bus.onDuty = false;
+        if (!line.active) this.endShift(actor, bus);
         this.memory.refreshBus(bus);
       }
       return line;
@@ -181,8 +214,8 @@ export class ControlService {
     });
   }
 
-  createBus(actor: Profile, input: unknown): Bus {
-    return this.command(actor, 'bus.crear', 'buses', () => {
+  createBus(actor: Profile, input: unknown): Promise<Bus> {
+    return this.catalogCommand(actor, 'bus.crear', 'buses', async () => {
       const body = objectBody(input);
       const line = this.line(this.identifier(body.line, 'La línea'));
       const internal = this.identifier(body.internal, 'El interno');
@@ -198,13 +231,14 @@ export class ControlService {
         source: 'simulado', lastSeen: Date.now(), stale: false,
         onDuty: false, status: 'activo', active: true,
       };
+      await this.registry?.saveUnit({ line: line.id, internal, plate, max, active: true });
       this.memory.buses.push(bus);
       return bus;
     });
   }
 
-  updateBus(actor: Profile, id: string, input: unknown): Bus {
-    return this.command(actor, 'bus.actualizar', id, () => {
+  updateBus(actor: Profile, id: string, input: unknown): Promise<Bus> {
+    return this.catalogCommand(actor, 'bus.actualizar', id, async () => {
       const bus = this.bus(id);
       const body = objectBody(input);
       const next = {
@@ -219,9 +253,15 @@ export class ControlService {
       if (next.status !== 'emergencia' && highIncident) {
         throw new BadRequestException('Primero resuelve los incidentes graves de la unidad.');
       }
+      // El estado operativo es de Rutabol: una emergencia no depende del registro.
+      if (next.plate !== bus.plate || next.max !== bus.max || next.active !== bus.active) {
+        await this.registry?.saveUnit({
+          line: bus.line, internal: bus.internal, plate: next.plate, max: next.max, active: next.active,
+        });
+      }
       const enteringEmergency = bus.status !== 'emergencia' && next.status === 'emergencia';
       Object.assign(bus, next);
-      if (!bus.active) bus.onDuty = false;
+      if (!bus.active) this.endShift(actor, bus);
       if (bus.status === 'emergencia' && !highIncident &&
         !this.memory.alerts.some((item) => item.busId === id && item.kind === 'emergencia')) {
         this.memory.alerts.push({
@@ -262,7 +302,7 @@ export class ControlService {
   }
 
   createDriver(actor: Profile, input: unknown) {
-    return this.command(actor, 'chofer.asignar', 'choferes', () => {
+    return this.catalogCommand(actor, 'chofer.asignar', 'choferes', async () => {
       const body = objectBody(input);
       const line = this.identifier(body.line, 'La línea');
       const internal = this.identifier(body.internal, 'El interno');
@@ -275,15 +315,18 @@ export class ControlService {
       }
       const name = requiredText(body.name, 'El nombre', 3, 120);
       const pin = this.pin(body.pin);
-      this.memory.addUser({
+      const profile: Profile = {
         userId, name, role: 'chofer', status: 'activo', line, internal, busId: bus.id,
-      }, pin);
+      };
+      const secret = await hashPassword(pin);
+      await this.driverRepository?.create(profile, secret);
+      this.memory.addUser(profile, secret);
       return this.drivers().find((item) => item.userId === userId)!;
     });
   }
 
   updateDriver(actor: Profile, id: string, input: unknown) {
-    return this.command(actor, 'chofer.actualizar', id, () => {
+    return this.catalogCommand(actor, 'chofer.actualizar', id, async () => {
       const user = this.memory.users.get(id);
       if (!user || user.profile.role !== 'chofer') {
         throw new NotFoundException('Conductor no encontrado.');
@@ -294,17 +337,27 @@ export class ControlService {
       const active = body.active === undefined
         ? user.profile.status === 'activo' : booleanValue(body.active);
       const pin = body.pin === undefined ? undefined : this.pin(body.pin);
+      const status = active ? 'activo' : 'suspendido';
+      const secret = pin === undefined ? await user.secret : await hashPassword(pin);
+      await this.driverRepository?.update({ ...user.profile, name, status }, secret, !active || pin !== undefined);
       user.profile.name = name;
-      user.profile.status = active ? 'activo' : 'suspendido';
-      if (pin !== undefined) user.secret = hashPassword(pin);
+      user.profile.status = status;
+      user.secret = Promise.resolve(secret);
       if (!active || pin !== undefined) {
         for (const [token, session] of this.memory.sessions) {
           if (session.userId === id) this.memory.sessions.delete(token);
         }
       }
-      if (!active) this.bus(user.profile.busId!).onDuty = false;
+      if (!active) this.endShift(actor, this.bus(user.profile.busId!));
       return this.drivers().find((item) => item.userId === id)!;
     });
+  }
+
+  /** Apaga la jornada y la anota: al reiniciar, la auditoría dice quién seguía en servicio. */
+  private endShift(actor: Profile, bus: Bus): void {
+    if (!bus.onDuty) return;
+    bus.onDuty = false;
+    this.audit.log(actor, 'jornada.finalizar', bus.id, 'ok', 'Jornada cerrada por el Centro de Control.');
   }
 
   overview() {

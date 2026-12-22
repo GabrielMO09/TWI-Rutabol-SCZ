@@ -3,14 +3,10 @@ import type { MemoryService } from '../micros/memory.service';
 import type {
   Alert, AuditEntry, Incident, Notification, OccupancyEvent, Position, Role,
 } from '../micros/models';
+import { syncCapacity } from '../ops/occupancy';
+import { demoSeed } from '../shared/security';
+import { STATUS_TO_DB, TYPE_TO_DB, writeIncident } from './pg-incident.repository';
 
-const TYPE_TO_DB: Record<Incident['type'], string> = {
-  accidente: 'accidente', 'falla-mecanica': 'falla_mecanica', bloqueo: 'bloqueo',
-  averia: 'averia', otro: 'otra',
-};
-const STATUS_TO_DB: Record<Incident['status'], string> = {
-  reportado: 'reportada', 'en-atencion': 'en_atencion', resuelto: 'resuelta',
-};
 const invert = <T extends string>(map: Record<T, string>) =>
   Object.fromEntries(Object.entries(map).map(([key, value]) => [value, key])) as Record<string, T>;
 const TYPE_FROM_DB = invert(TYPE_TO_DB);
@@ -22,10 +18,32 @@ interface IncidentRow {
   historial: { at: number; status: string; by: string | null }[];
 }
 
-/** Auditoría, notificaciones, incidentes, alertas y eventos de ocupación (los de la simulación no se guardan). */
+/** Devuelve a cada micro la ocupación y la jornada que tenía antes del reinicio. Sin registro, no se toca. */
+export function applyBusState(
+  memory: MemoryService,
+  occupancy: { bus: string; value: number }[],
+  shifts: { bus: string; action: string; at: Date }[],
+) {
+  for (const { bus: id, value } of occupancy) {
+    const bus = memory.buses.find((item) => item.id === id);
+    if (!bus) continue;
+    bus.occupancy = value;
+    syncCapacity(memory, bus);
+  }
+  for (const { bus: id, action, at } of shifts) {
+    const bus = memory.buses.find((item) => item.id === id);
+    if (!bus) continue;
+    bus.onDuty = action === 'jornada.iniciar' && bus.active &&
+      memory.lines.some((line) => line.id === bus.line && line.active);
+    if (bus.onDuty) bus.startedAt = at.getTime();
+  }
+}
+
+/**
+ * Incidentes, alertas y eventos de ocupación (los de la simulación no se guardan). La auditoría y las
+ * notificaciones solo se cargan aquí: las escribe Journal.
+ */
 export class OperationsStore {
-  private readonly audit = new Set<string>();
-  private readonly notifications = new Map<string, string>();
   private readonly incidents = new Map<string, string>();
   private readonly alerts = new Set<string>();
   private readonly occupancy = new Set<string>();
@@ -45,7 +63,6 @@ export class OperationsStore {
     );
     for (const row of audit.rows) {
       this.memory.adopt(row.ref_app);
-      this.audit.add(row.ref_app);
       this.memory.audit.push({
         id: row.ref_app, at: row.fecha.getTime(), actorId: row.detalle?.actorId ?? row.actor ?? 'desconocido',
         actorRole: row.rol_actor ?? 'pasajero', action: row.accion, target: row.objetivo ?? '',
@@ -70,7 +87,6 @@ export class OperationsStore {
       };
       list.push(note);
       this.memory.notifications.set(row.identificador, list);
-      this.notifications.set(note.id, String(note.read));
     }
 
     const incidents = await this.db.query<IncidentRow>(
@@ -145,19 +161,30 @@ export class OperationsStore {
       });
       this.occupancy.add(row.ref_app);
     }
+
+    // Aparte del historial (limitado a 1000): aquí se necesita el último de cada micro.
+    const current = await this.db.query<{ bus: string; value: number }>(
+      `SELECT DISTINCT ON (o.id_unidad) l.numero||'-'||u.numero_interno AS bus,o.ocupacion_resultante AS value
+         FROM rutabol.registro_ocupacion o
+         JOIN rutabol.unidad_transporte u ON u.id_unidad=o.id_unidad
+         JOIN rutabol.linea l ON l.id_linea=u.id_linea
+        WHERE $1 OR o.ref_app NOT LIKE 'DEMO-%'
+        ORDER BY o.id_unidad,o.fecha_hora DESC,o.id_ocupacion DESC`,
+      [demoSeed()],
+    );
+    const shifts = await this.db.query<{ bus: string; action: string; at: Date }>(
+      `SELECT DISTINCT ON (objetivo) objetivo AS bus,accion AS action,fecha AS at
+         FROM rutabol.auditoria
+        WHERE accion IN ('jornada.iniciar','jornada.finalizar') AND resultado='ok'
+        ORDER BY objetivo,fecha DESC,id_auditoria DESC`,
+    );
+    applyBusState(this.memory, current.rows, shifts.rows);
   }
 
   private incidentPrint = (incident: Incident) =>
     JSON.stringify([incident.status, incident.severity, incident.history.length]);
 
   async run() {
-    const audit = this.memory.audit.filter((entry) => !this.audit.has(entry.id));
-    const notes: [string, Notification][] = [];
-    for (const [userId, list] of this.memory.notifications) {
-      for (const note of list) {
-        if (this.notifications.get(note.id) !== String(note.read)) notes.push([userId, note]);
-      }
-    }
     const incidents = this.memory.incidents.filter(
       (incident) => this.incidents.get(incident.id) !== this.incidentPrint(incident),
     );
@@ -168,59 +195,9 @@ export class OperationsStore {
     const events = this.memory.occupancyEvents.filter(
       (event) => event.by !== 'simulador' && !this.occupancy.has(event.id),
     );
-    if (![audit, notes, incidents, alerts, closed, events].some((list) => list.length)) return;
+    if (![incidents, alerts, closed, events].some((list) => list.length)) return;
     await this.db.tx(async (client) => {
-      for (const entry of audit) {
-        await client.query(
-          `INSERT INTO rutabol.auditoria(ref_app,id_usuario,rol_actor,entidad,accion,objetivo,resultado,detalle,fecha)
-           VALUES($1,(SELECT id_usuario FROM rutabol.usuario WHERE identificador=$2),$3,$4,$5,$6,$7,$8::jsonb,
-                  to_timestamp($9/1000.0)) ON CONFLICT (ref_app) DO NOTHING`,
-          [
-            entry.id, entry.actorId, entry.actorRole, entry.action.split('.')[0].slice(0, 100),
-            entry.action.slice(0, 50), entry.target, entry.result,
-            JSON.stringify({ detail: entry.detail, actorId: entry.actorId }), entry.at,
-          ],
-        );
-      }
-      for (const [userId, note] of notes) {
-        await client.query(
-          `INSERT INTO rutabol.notificacion(ref_app,id_usuario,tipo,titulo,mensaje,fecha,leida)
-           SELECT $1,id_usuario,$3,$4,$5,to_timestamp($6/1000.0),$7 FROM rutabol.usuario WHERE identificador=$2
-           ON CONFLICT (ref_app) DO UPDATE SET leida=EXCLUDED.leida`,
-          [note.id, userId, note.kind.slice(0, 50), note.title.slice(0, 160), note.body, note.at, note.read],
-        );
-      }
-      for (const incident of incidents) {
-        const [first] = incident.history;
-        await client.query(
-          `INSERT INTO rutabol.incidencia(ref_app,id_unidad,id_reportante,tipo,severidad,descripcion,latitud,longitud,fecha,estado)
-           SELECT $1,u.id_unidad,(SELECT id_usuario FROM rutabol.usuario WHERE identificador=$2),$3,$4,$5,$6,$7,
-                  to_timestamp($8/1000.0),$9
-             FROM rutabol.unidad_transporte u JOIN rutabol.linea l ON l.id_linea=u.id_linea
-            WHERE l.numero=$10 AND u.numero_interno=$11
-           ON CONFLICT (ref_app) DO UPDATE SET estado=EXCLUDED.estado,severidad=EXCLUDED.severidad`,
-          [
-            incident.id, first?.by ?? null, TYPE_TO_DB[incident.type], incident.severity,
-            incident.description, incident.pos?.[0] ?? null, incident.pos?.[1] ?? null, incident.at,
-            STATUS_TO_DB[incident.status], incident.line, incident.internal,
-          ],
-        );
-        // El historial es solo de adición: se insertan las entradas que aún no están.
-        const saved = await client.query<{ n: number }>(
-          `SELECT count(*)::int AS n FROM rutabol.historial_incidencia h
-             JOIN rutabol.incidencia i ON i.id_incidencia=h.id_incidencia WHERE i.ref_app=$1`,
-          [incident.id],
-        );
-        for (const item of incident.history.slice(saved.rows[0].n)) {
-          await client.query(
-            `INSERT INTO rutabol.historial_incidencia(id_incidencia,estado,id_usuario,fecha)
-             SELECT i.id_incidencia,$2,(SELECT id_usuario FROM rutabol.usuario WHERE identificador=$3),
-                    to_timestamp($4/1000.0)
-               FROM rutabol.incidencia i WHERE i.ref_app=$1`,
-            [incident.id, STATUS_TO_DB[item.status], item.by, item.at],
-          );
-        }
-      }
+      for (const incident of incidents) await writeIncident(client, incident);
       for (const alert of alerts) {
         await client.query(
           `INSERT INTO rutabol.alerta(ref_app,id_unidad,tipo,mensaje,fecha)
@@ -247,8 +224,6 @@ export class OperationsStore {
         );
       }
     });
-    for (const entry of audit) this.audit.add(entry.id);
-    for (const [, note] of notes) this.notifications.set(note.id, String(note.read));
     for (const incident of incidents) this.incidents.set(incident.id, this.incidentPrint(incident));
     for (const alert of alerts) this.alerts.add(alert.id);
     for (const id of closed) this.alerts.delete(id);

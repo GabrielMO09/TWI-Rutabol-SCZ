@@ -20,7 +20,6 @@ export class PublicService {
         line: incident.line,
         internal: incident.internal,
         type: incident.type,
-        description: incident.description,
         ...(incident.pos ? { pos: [...incident.pos] } : {}),
         severity: incident.severity,
         status: incident.status,
@@ -49,7 +48,9 @@ export class PublicService {
     const ids = new Set(buses.map((bus) => bus.id));
     return {
       buses,
-      alerts: structuredClone(this.memory.alerts.filter((alert) => ids.has(alert.busId))),
+      // El texto libre de un incidente no se publica: la alerta solo avisa que existe.
+      alerts: structuredClone(this.memory.alerts.filter((alert) => ids.has(alert.busId)))
+        .map((alert) => alert.kind === 'incidente' ? { ...alert, message: 'Incidente reportado en la unidad.' } : alert),
       incidents: this.incidents(),
     };
   }

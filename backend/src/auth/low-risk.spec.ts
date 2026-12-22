@@ -61,6 +61,20 @@ describe('Robustez de autenticación y credenciales', () => {
     await expect(context.auth.loginPassenger(VALID_LOGIN, newIp)).resolves.toHaveProperty('token');
   });
 
+  it('bloquea al chofer durante una hora tras 10 PIN fallidos desde distintas IP', async () => {
+    const compare = jest.spyOn(security, 'matchesPassword').mockResolvedValue(false);
+    const driver = { line: '17', internal: '045', pin: '0000' };
+    for (let index = 1; index < 10; index += 1) {
+      await expect(context.auth.loginDriver(driver, `192.0.2.${index}`))
+        .rejects.toMatchObject({ status: 401 });
+    }
+    await expect(context.auth.loginDriver(driver, '192.0.2.10')).rejects.toMatchObject({ status: 429 });
+    compare.mockRestore();
+    await expect(context.auth.loginDriver({ ...driver, pin: '1234' }, '192.0.2.11')).rejects.toMatchObject({
+      status: 429, message: 'Demasiados intentos. Intenta de nuevo en 60 minutos.',
+    });
+  });
+
   it.each(['Clave-A', '12345678'])('rechaza la contraseña %s', (value) => {
     expect(() => password(value)).toThrow(expect.objectContaining({ status: 400 }));
   });
@@ -89,7 +103,7 @@ describe('Robustez de autenticación y credenciales', () => {
       .resolves.toHaveProperty('token');
   });
 
-  it('omite la recuperación si el identificador coincide con dos roles', () => {
+  it('omite la recuperación si el identificador coincide con dos roles', async () => {
     context.memory.users.get('control@rutabol.bo')!.profile.email = USER_ID;
 
     expect(context.auth.recoveryRequest({ id: USER_ID })).toEqual({ sent: true });
@@ -114,7 +128,7 @@ describe('Robustez de autenticación y credenciales', () => {
     })).rejects.toMatchObject({ status: 409, message: ACCOUNT_CONFLICT });
   });
 
-  it('exige CREDENTIAL_SECRET en producción', () => {
+  it('exige CREDENTIAL_SECRET en producción', async () => {
     const previousEnv = process.env.NODE_ENV;
     const previousSecret = process.env.CREDENTIAL_SECRET;
     try {
@@ -143,7 +157,7 @@ describe('Límites SSE', () => {
     jest.useRealTimers();
   });
 
-  it('rechaza con 429 la conexión 21 de una IP y libera el cupo al desconectar', () => {
+  it('rechaza con 429 la conexión 21 de una IP y libera el cupo al desconectar', async () => {
     const stream = events.connect('192.0.2.1');
     const active = Array.from({ length: 20 }, () => stream.subscribe());
     const onError = jest.fn();
@@ -157,21 +171,21 @@ describe('Límites SSE', () => {
     expect(onError).toHaveBeenCalledTimes(1);
   });
 
-  it('agrupa emisiones durante 300 ms y cancela el tick pendiente al cerrar', () => {
+  it('agrupa emisiones durante 300 ms y cancela el tick pendiente al cerrar', async () => {
     jest.useFakeTimers();
     const onTick = jest.fn();
     events.connect('192.0.2.1').subscribe(onTick);
 
     events.emit();
-    jest.advanceTimersByTime(299);
+    await jest.advanceTimersByTimeAsync(299);
     events.emit();
     expect(onTick).not.toHaveBeenCalled();
-    jest.advanceTimersByTime(1);
+    await jest.advanceTimersByTimeAsync(1);
     expect(onTick).toHaveBeenCalledTimes(1);
     expect(onTick).toHaveBeenCalledWith({ data: { type: 'tick' } });
 
     events.emit();
-    jest.advanceTimersByTime(300);
+    await jest.advanceTimersByTimeAsync(300);
     expect(onTick).toHaveBeenCalledTimes(2);
 
     events.emit();

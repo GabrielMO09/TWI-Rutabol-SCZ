@@ -48,12 +48,6 @@ export const DRIVERS = [
   { line: "11", internal: "033", pin: "1234", name: "José Taborga" },
 ];
 
-export const DEMO_STUDENT = {
-  id: "estudiante@upds.edu.bo",
-  password: "123456",
-  name: "Estudiante de Prueba",
-};
-
 export type OccState = "disponible" | "moderado" | "casi-lleno" | "lleno";
 export const OCC_LABEL: Record<OccState, string> = {
   disponible: "Disponible",

@@ -5,6 +5,9 @@ import { InputPipe } from './shared/input.pipe';
 import { sessionCookieAuthorization } from './shared/session-cookie';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule, ObserveInstrument } from './app.module';
+import { AuthService } from './auth/auth.service';
+import { auditTrail } from './shared/audit.middleware';
+import { AuditService } from './shared/audit.service';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
@@ -20,6 +23,8 @@ async function bootstrap() {
   app.use(sessionCookieAuthorization);
   app.useGlobalPipes(new InputPipe());
   app.useBodyParser('json', { limit: '5mb' });
+  // Después de leer el cuerpo: antes se perdería el contexto de la petición.
+  app.use(auditTrail(app.get(AuditService, { strict: false }), app.get(AuthService, { strict: false })));
   app.enableCors({
     origin: process.env.FRONTEND_URL ?? 'http://localhost:3000',
     credentials: true,

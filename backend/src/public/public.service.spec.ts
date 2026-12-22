@@ -56,6 +56,18 @@ describe('Consultas públicas', () => {
     expect(() => context.publicService.nearby({ lat: 91, lng: 0 })).toThrow();
   });
 
+  it('world no publica el texto libre de los incidentes', () => {
+    const busId = context.memory.buses[0].id;
+    context.memory.incidents.push({
+      id: 'INC-9', busId, line: '17', internal: '045', type: 'bloqueo', description: 'texto privado',
+      severity: 'media', status: 'reportado', at: 1, updatedAt: 1, history: [],
+    } as never);
+    context.memory.alerts.push({ id: 'A-9', busId, at: 1, kind: 'incidente', message: 'Incidente INC-9: texto privado' });
+    const world = context.publicService.world();
+    expect(world.incidents.some((incident) => incident.id === 'INC-9')).toBe(true);
+    expect(JSON.stringify(world)).not.toContain('texto privado');
+  });
+
   it('interpola ida y vuelta sobre la misma polilínea', () => {
     const points = context.memory.lines[0].waypoints;
     expect(interpolate(points, 0)).toEqual(points[0]);

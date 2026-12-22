@@ -1,10 +1,20 @@
 # PostgreSQL de Rutabol-SCZ con volumen persistente y TRES bases en un mismo servidor:
 #   rutabol_scz (operacion), registro_academico (instituciones y estudiantes), registro_transporte (lineas, rutas, paradas).
-#   docker compose up -d            -> levanta la BD (puerto 5434, no choca con un PG local en 5432)
+#   docker compose up -d --build    -> levanta la BD (puerto 5435; DB_PORT lo cambia), el DNS y transport-api (3030)
 #   docker compose restart postgres -> los datos sobreviven (volumen "pgdata")
 #   docker compose down -v          -> BORRA el volumen y los datos
 # Contrasenas: variables de entorno o los valores por defecto de DESARROLLO de abajo (cambiarlos fuera de local).
 #   docker compose --profile full up -d --build -> levanta la BD, la API y el frontend
+# Las contrasenas de las instituciones NO tienen valor por defecto: definelas en .env (ver .env.example).
+# Bases de las instituciones simuladas (opt-in; los *-init / postgres-instituciones corren una vez y salen):
+#   --profile instituciones -> las seis (PostgreSQL, MySQL y SQL Server)
+#   --profile mysql | --profile sqlserver -> solo ese motor
+#   --profile upds -> solo la API de la UPDS con su base (puerto 3011)
+#   --profile utepsa -> solo la API de UTEPSA con su base (puerto 3012)
+#   --profile nur -> solo la API de la NUR con su base (puerto 3013)
+#   --profile lasalle -> solo la API del Colegio La Salle con su base (puerto 3021)
+#   --profile dsavio -> solo la API del Colegio Domingo Savio con su base (puerto 3022)
+#   --profile adventista -> solo la API de la U.E. Adventista con su base (puerto 3023)
 name: rutabol-scz-pg18
 services:
   postgres:
@@ -25,14 +35,15 @@ services:
       DB_TRANSPORTE_PASSWORD: ${DB_TRANSPORTE_PASSWORD:-transporte_dev_pass}
     ports:
       # Solo local: sin 127.0.0.1 Postgres quedaria abierto a toda la red con contrasenas de desarrollo.
-      - "127.0.0.1:${DB_PORT:-5434}:5432"
+      - "127.0.0.1:${DB_PORT:-5435}:5432"
     volumes:
       - pgdata:/var/lib/postgresql
-      # Solo se ejecuta en el PRIMER arranque (volumen vacio): crea las 3 bases y carga bd/<base>/01_esquema.sql + 02_datos.sql.
-      - ./bd:/bd:ro
-      - ./bd/00_init_bases.sh:/docker-entrypoint-initdb.d/00_init_bases.sh:ro
+      # Solo se ejecuta en el PRIMER arranque (volumen vacio): crea las 3 bases y carga infrastructure/postgres/<base>/01_esquema.sql + 02_datos.sql.
+      - ./infrastructure/postgres:/bd:ro
+      - ./infrastructure/postgres/00_init_bases.sh:/docker-entrypoint-initdb.d/00_init_bases.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      # -h 127.0.0.1: el servidor temporal de inicializacion no escucha TCP y no cuenta como sano.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -46,9 +57,411 @@ services:
       - "127.0.0.1:${DNS_PORT:-53}:53/udp"
       - "127.0.0.1:${DNS_PORT:-53}:53/tcp"
     volumes:
-      - ./dns/named.conf:/etc/bind/named.conf:ro
-      - ./dns/db.rutabol.scz:/etc/bind/db.rutabol.scz:ro
+      - ./infrastructure/dns/named.conf:/etc/bind/named.conf:ro
+      - ./infrastructure/dns/db.rutabol.scz:/etc/bind/db.rutabol.scz:ro
     command: ["-g", "-c", "/etc/bind/named.conf"]
+
+  # Registro oficial de transporte: dueño de registro_transporte. Requiere TRANSPORT_API_KEY en .env.
+  transport-api:
+    build:
+      context: ./services/transport-api
+    image: rutabol-transport-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      API_KEY: ${TRANSPORT_API_KEY:-}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_TRANSPORTE_NAME:-registro_transporte}
+      DB_USER: ${DB_TRANSPORTE_USER:-transporte_app}
+      DB_PASSWORD: ${DB_TRANSPORTE_PASSWORD:-transporte_dev_pass}
+    ports:
+      - "127.0.0.1:${TRANSPORT_API_PORT:-3030}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  postgres-instituciones:
+    profiles: ["instituciones", "upds", "lasalle"]
+    image: postgres:18
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: ${DB_OWNER_USER:-rutabol_owner}
+      PGPASSWORD: ${DB_OWNER_PASSWORD:-owner_dev_pass}
+      POSTGRES_DB: ${DB_NAME:-rutabol_scz}
+      UPDS_DB_USER: ${UPDS_DB_USER:-upds_app}
+      UPDS_DB_PASSWORD: ${UPDS_DB_PASSWORD:-}
+      LASALLE_DB_USER: ${LASALLE_DB_USER:-lasalle_app}
+      LASALLE_DB_PASSWORD: ${LASALLE_DB_PASSWORD:-}
+    volumes:
+      - ./infrastructure/postgres:/bd:ro
+    entrypoint: ["sh", "/bd/instituciones.sh"]
+
+  mysql:
+    profiles: ["instituciones", "mysql", "utepsa", "dsavio"]
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${MYSQL_PORT:-3308}:3306"
+    volumes:
+      - mysqldata:/var/lib/mysql
+    healthcheck:
+      # -h 127.0.0.1: el servidor temporal de inicializacion no escucha TCP y no cuenta como sano.
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysqladmin ping -h 127.0.0.1 -uroot"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  mysql-init:
+    profiles: ["instituciones", "mysql", "utepsa", "dsavio"]
+    image: mysql:8.4
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
+      UTEPSA_DB_USER: ${UTEPSA_DB_USER:-utepsa_app}
+      UTEPSA_DB_PASSWORD: ${UTEPSA_DB_PASSWORD:-}
+      DSAVIO_DB_USER: ${DSAVIO_DB_USER:-dsavio_app}
+      DSAVIO_DB_PASSWORD: ${DSAVIO_DB_PASSWORD:-}
+    volumes:
+      - ./infrastructure/mysql:/bd:ro
+    entrypoint: ["sh", "/bd/instituciones.sh"]
+
+  sqlserver:
+    profiles: ["instituciones", "sqlserver", "nur", "adventista"]
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    restart: unless-stopped
+    # El script de la imagen queda como PID 1 y no reenvia SIGTERM: sin esto Docker mata SQL Server (exit 137).
+    entrypoint: ["/opt/mssql/bin/sqlservr"]
+    stop_grace_period: 60s
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_MEMORY_LIMIT_MB: "2048"
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${MSSQL_PORT:-1434}:1433"
+    volumes:
+      - sqlserverdata:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "SQLCMDPASSWORD=$$MSSQL_SA_PASSWORD /opt/mssql-tools18/bin/sqlcmd -C -b -S localhost -U sa -Q 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  sqlserver-init:
+    profiles: ["instituciones", "sqlserver", "nur", "adventista"]
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    environment:
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-}
+      NUR_DB_USER: ${NUR_DB_USER:-nur_app}
+      NUR_DB_PASSWORD: ${NUR_DB_PASSWORD:-}
+      ADVENTISTA_DB_USER: ${ADVENTISTA_DB_USER:-adventista_app}
+      ADVENTISTA_DB_PASSWORD: ${ADVENTISTA_DB_PASSWORD:-}
+    volumes:
+      - ./infrastructure/sqlserver:/bd:ro
+    entrypoint: ["bash", "/bd/instituciones.sh"]
+
+  # Registros locales ficticios, sembrados con el ORM. Corre una vez y sale.
+  upds-seed:
+    profiles: ["instituciones", "upds"]
+    build:
+      context: ./services/universities/upds-api
+    image: rutabol-upds-api
+    depends_on:
+      postgres-instituciones:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: upds_db
+      DB_USER: ${UPDS_DB_USER:-upds_app}
+      DB_PASSWORD: ${UPDS_DB_PASSWORD:-}
+    command: ["node", "dist/seed"]
+
+  upds-api:
+    profiles: ["instituciones", "upds"]
+    image: rutabol-upds-api
+    pull_policy: never  # la construye upds-seed
+    restart: unless-stopped
+    depends_on:
+      upds-seed:
+        condition: service_completed_successfully
+    environment:
+      API_KEY: ${UPDS_API_KEY:-}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: upds_db
+      DB_USER: ${UPDS_DB_USER:-upds_app}
+      DB_PASSWORD: ${UPDS_DB_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${UPDS_API_PORT:-3011}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  utepsa-seed:
+    profiles: ["instituciones", "utepsa"]
+    build:
+      context: ./services/universities/utepsa-api
+    image: rutabol-utepsa-api
+    depends_on:
+      mysql-init:
+        condition: service_completed_successfully
+    environment:
+      DB_CONNECTION: mysql
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_DATABASE: utepsa_db
+      DB_USERNAME: ${UTEPSA_DB_USER:-utepsa_app}
+      DB_PASSWORD: ${UTEPSA_DB_PASSWORD:-}
+      APP_ENV: production
+      APP_DEBUG: "false"
+      LOG_CHANNEL: stderr
+      CACHE_STORE: array
+    command: ["php", "artisan", "db:seed", "--force"]
+
+  utepsa-api:
+    profiles: ["instituciones", "utepsa"]
+    image: rutabol-utepsa-api
+    pull_policy: never  # la construye utepsa-seed
+    restart: unless-stopped
+    depends_on:
+      utepsa-seed:
+        condition: service_completed_successfully
+    environment:
+      API_KEY: ${UTEPSA_API_KEY:-}
+      DB_CONNECTION: mysql
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_DATABASE: utepsa_db
+      DB_USERNAME: ${UTEPSA_DB_USER:-utepsa_app}
+      DB_PASSWORD: ${UTEPSA_DB_PASSWORD:-}
+      APP_ENV: production
+      APP_DEBUG: "false"
+      LOG_CHANNEL: stderr
+      CACHE_STORE: array
+    ports:
+      - "127.0.0.1:${UTEPSA_API_PORT:-3012}:80"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  nur-seed:
+    profiles: ["instituciones", "nur"]
+    build:
+      context: ./services/universities/nur-api
+    image: rutabol-nur-api
+    depends_on:
+      sqlserver-init:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: sqlserver
+      DB_NAME: nur_db
+      DB_USER: ${NUR_DB_USER:-nur_app}
+      DB_PASSWORD: ${NUR_DB_PASSWORD:-}
+    command: ["seed"]
+
+  nur-api:
+    profiles: ["instituciones", "nur"]
+    image: rutabol-nur-api
+    pull_policy: never  # la construye nur-seed
+    restart: unless-stopped
+    depends_on:
+      nur-seed:
+        condition: service_completed_successfully
+    environment:
+      API_KEY: ${NUR_API_KEY:-}
+      DB_HOST: sqlserver
+      DB_NAME: nur_db
+      DB_USER: ${NUR_DB_USER:-nur_app}
+      DB_PASSWORD: ${NUR_DB_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${NUR_API_PORT:-3013}:8080"
+    healthcheck:
+      test: ["CMD", "dotnet", "Nur.Api.dll", "health"]
+      interval: 10s
+      timeout: 8s
+      retries: 5
+      start_period: 10s
+
+  lasalle-seed:
+    profiles: ["instituciones", "lasalle"]
+    build:
+      context: ./services/schools/lasalle-api
+    image: rutabol-lasalle-api
+    depends_on:
+      postgres-instituciones:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: colegio_lasalle_db
+      DB_USER: ${LASALLE_DB_USER:-lasalle_app}
+      DB_PASSWORD: ${LASALLE_DB_PASSWORD:-}
+    command: ["node", "dist/seed"]
+
+  lasalle-api:
+    profiles: ["instituciones", "lasalle"]
+    image: rutabol-lasalle-api
+    pull_policy: never  # la construye lasalle-seed
+    restart: unless-stopped
+    depends_on:
+      lasalle-seed:
+        condition: service_completed_successfully
+    environment:
+      API_KEY: ${LASALLE_API_KEY:-}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: colegio_lasalle_db
+      DB_USER: ${LASALLE_DB_USER:-lasalle_app}
+      DB_PASSWORD: ${LASALLE_DB_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${LASALLE_API_PORT:-3021}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  dsavio-seed:
+    profiles: ["instituciones", "dsavio"]
+    build:
+      context: ./services/schools/dsavio-api
+    image: rutabol-dsavio-api
+    depends_on:
+      mysql-init:
+        condition: service_completed_successfully
+    environment:
+      DB_CONNECTION: mysql
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_DATABASE: colegio_dsavio_db
+      DB_USERNAME: ${DSAVIO_DB_USER:-dsavio_app}
+      DB_PASSWORD: ${DSAVIO_DB_PASSWORD:-}
+      APP_ENV: production
+      APP_DEBUG: "false"
+      LOG_CHANNEL: stderr
+      CACHE_STORE: array
+    command: ["php", "artisan", "db:seed", "--force"]
+
+  dsavio-api:
+    profiles: ["instituciones", "dsavio"]
+    image: rutabol-dsavio-api
+    pull_policy: never  # la construye dsavio-seed
+    restart: unless-stopped
+    depends_on:
+      dsavio-seed:
+        condition: service_completed_successfully
+    environment:
+      API_KEY: ${DSAVIO_API_KEY:-}
+      DB_CONNECTION: mysql
+      DB_HOST: mysql
+      DB_PORT: "3306"
+      DB_DATABASE: colegio_dsavio_db
+      DB_USERNAME: ${DSAVIO_DB_USER:-dsavio_app}
+      DB_PASSWORD: ${DSAVIO_DB_PASSWORD:-}
+      APP_ENV: production
+      APP_DEBUG: "false"
+      LOG_CHANNEL: stderr
+      CACHE_STORE: array
+    ports:
+      - "127.0.0.1:${DSAVIO_API_PORT:-3022}:80"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  adventista-seed:
+    profiles: ["instituciones", "adventista"]
+    build:
+      context: ./services/schools/adventista-api
+    image: rutabol-adventista-api
+    depends_on:
+      sqlserver-init:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: sqlserver
+      DB_NAME: colegio_adventista_db
+      DB_USER: ${ADVENTISTA_DB_USER:-adventista_app}
+      DB_PASSWORD: ${ADVENTISTA_DB_PASSWORD:-}
+    command: ["seed"]
+
+  adventista-api:
+    profiles: ["instituciones", "adventista"]
+    image: rutabol-adventista-api
+    pull_policy: never  # la construye adventista-seed
+    restart: unless-stopped
+    depends_on:
+      adventista-seed:
+        condition: service_completed_successfully
+    environment:
+      API_KEY: ${ADVENTISTA_API_KEY:-}
+      DB_HOST: sqlserver
+      DB_NAME: colegio_adventista_db
+      DB_USER: ${ADVENTISTA_DB_USER:-adventista_app}
+      DB_PASSWORD: ${ADVENTISTA_DB_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${ADVENTISTA_API_PORT:-3023}:8080"
+    healthcheck:
+      test: ["CMD", "dotnet", "Adventista.Api.dll", "health"]
+      interval: 10s
+      timeout: 8s
+      retries: 5
+      start_period: 10s
+
+  academic-gateway:
+    profiles: ["instituciones"]
+    build:
+      context: ./services/academic-gateway
+    image: rutabol-academic-gateway
+    restart: unless-stopped
+    # Sin depends_on: una institucion caida se informa como UNAVAILABLE.
+    environment:
+      API_KEY: ${GATEWAY_API_KEY:-}
+      UPDS_API_URL: http://upds-api:3000
+      UPDS_API_KEY: ${UPDS_API_KEY:-}
+      UTEPSA_API_URL: http://utepsa-api:80
+      UTEPSA_API_KEY: ${UTEPSA_API_KEY:-}
+      NUR_API_URL: http://nur-api:8080
+      NUR_API_KEY: ${NUR_API_KEY:-}
+      LASALLE_API_URL: http://lasalle-api:3000
+      LASALLE_API_KEY: ${LASALLE_API_KEY:-}
+      DSAVIO_API_URL: http://dsavio-api:80
+      DSAVIO_API_KEY: ${DSAVIO_API_KEY:-}
+      ADVENTISTA_API_URL: http://adventista-api:8080
+      ADVENTISTA_API_KEY: ${ADVENTISTA_API_KEY:-}
+    ports:
+      - "127.0.0.1:${GATEWAY_API_PORT:-3010}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   backend:
     profiles: ["full"]
@@ -56,6 +469,8 @@ services:
       context: ./backend
     depends_on:
       postgres:
+        condition: service_healthy
+      transport-api:
         condition: service_healthy
     environment:
       PORT: "3001"
@@ -72,10 +487,18 @@ services:
       DB_TRANSPORTE_PASSWORD: ${DB_TRANSPORTE_PASSWORD:-transporte_dev_pass}
       DB_SSL: "${DB_SSL:-false}"
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      CONTROL_PASSWORD: ${CONTROL_PASSWORD:-}
       TRUST_PROXY: "${TRUST_PROXY:-}"
       CREDENTIAL_SECRET: ${CREDENTIAL_SECRET:?Define CREDENTIAL_SECRET en .env}
+      ACCREDITATION_STORE: ${ACCREDITATION_STORE:-repository}
+      GATEWAY_URL: ${DOCKER_GATEWAY_URL:-}
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:-}
+      ACADEMIC_PROVIDER: ${ACADEMIC_PROVIDER:-}
+      TRANSPORT_API_URL: http://transport-api:3000
+      TRANSPORT_API_KEY: ${TRANSPORT_API_KEY:-}
+      TRANSPORT_PROVIDER: ${TRANSPORT_PROVIDER:-}
     ports:
-      - "${BACKEND_PORT:-3001}:3001"
+      - "${APP_BIND:-127.0.0.1}:${BACKEND_PORT:-3001}:3001"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch(\"http://127.0.0.1:3001/api/health/db\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s
@@ -93,10 +516,12 @@ services:
       backend:
         condition: service_healthy
     ports:
-      - "${FRONTEND_PORT:-3000}:3000"
+      - "${APP_BIND:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
 
 volumes:
   pgdata:
+  mysqldata:
+  sqlserverdata:
 
 networks:
   default:

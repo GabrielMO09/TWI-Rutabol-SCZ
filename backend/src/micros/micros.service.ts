@@ -1,12 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { AuthService } from '../auth/auth.service';
+import { BoardingFacade } from './boarding.facade';
 import { MemoryService } from './memory.service';
 import type { Bus, LedgerEntry, Pass, Ticket } from './models';
-import { idempotencyKey, maskCode, objectBody, roundMoney, text } from './input';
+import { objectBody, roundMoney, text } from './input';
 import { FaresService } from '../shared/fares.service';
-import { WalletService } from '../shared/wallet.service';
-import { AccreditationService } from '../shared/accreditation.service';
 import { NotificationsService } from '../shared/notifications.service';
 import { PublicService } from '../public/public.service';
 import { AuditService } from '../shared/audit.service';
@@ -18,11 +17,10 @@ export class MicrosService {
     private readonly memory: MemoryService,
     private readonly auth: AuthService,
     private readonly fares: FaresService,
-    private readonly wallet: WalletService,
-    private readonly accreditation: AccreditationService,
     private readonly notifications: NotificationsService,
     private readonly publicService: PublicService,
     private readonly audit: AuditService,
+    private readonly boarding: BoardingFacade,
   ) {}
 
   listMicros(): Bus[] {
@@ -39,9 +37,7 @@ export class MicrosService {
   }
 
   private bus(id: string): Bus {
-    const bus = this.memory.buses.find((item) => item.id === id);
-    if (!bus) throw new NotFoundException(`No se encontró el micro con id ${id}.`);
-    return bus;
+    return this.boarding.bus(id);
   }
 
   private driverBus(id: string, authorization?: string): Bus {
@@ -49,63 +45,12 @@ export class MicrosService {
     return this.bus(id);
   }
 
-  private pending(busId: string): number {
-    return this.memory.reqs.filter((req) => req.busId === busId).length;
-  }
-
-  private available(bus: Bus): void {
-    this.memory.refreshBus(bus);
-    if (!bus.active || !bus.onDuty || bus.stale || bus.status !== 'activo' ||
-      !this.memory.lines.some((line) => line.id === bus.line && line.active)) {
-      throw new BadRequestException('La unidad no está disponible.');
-    }
-  }
-
   world() {
     return this.publicService.world();
   }
 
-  createTicket(input: unknown, authorization?: string): Ticket {
-    const profile = this.auth.requirePassenger(authorization);
-    const body = objectBody(input);
-    const key = idempotencyKey(body.idempotencyKey);
-    const existing = this.memory.tickets.find((ticket) =>
-      ticket.idempotencyKey === key &&
-      this.memory.ticketOwners.get(ticket.id) === profile.userId,
-    );
-    if (existing) return { ...existing };
-    const bus = this.bus(text(body.busId));
-    const transferred = this.memory.tickets.find((ticket) =>
-      this.memory.ticketOwners.get(ticket.id) === profile.userId &&
-      ticket.status === 'pase-temporal' && ticket.transferredTo === bus.id &&
-      this.memory.passes.some((pass) =>
-        pass.code === ticket.passCode && pass.expires > Date.now(),
-      ),
-    );
-    if (transferred) return { ...transferred };
-    this.available(bus);
-    if (bus.occupancy + this.pending(bus.id) >= bus.max) {
-      throw new BadRequestException('La unidad está llena. Elige otro micro.');
-    }
-    const category = profile.fareCategory ?? 'general';
-    const fare = this.fares.amount(category);
-    const id = this.memory.nextId('T');
-    this.wallet.debitFare(profile.userId, fare, id);
-    const ticket: Ticket = {
-      id, busId: bus.id, line: bus.line, internal: bus.internal,
-      fare, category, fareReason: this.accreditation.fareReason(profile.userId),
-      method: 'Credicard', at: Date.now(), status: 'pagado',
-      receiptNo: this.memory.nextReceipt(), idempotencyKey: key,
-    };
-    this.memory.tickets.push(ticket);
-    this.memory.ticketOwners.set(ticket.id, profile.userId);
-    this.memory.reqs.push({
-      id: this.memory.nextId('REQ'), busId: bus.id, ticketId: ticket.id,
-      userId: profile.userId, name: profile.name, category,
-      code: maskCode(profile.code ?? ''), photo: profile.photo, fare: ticket.fare,
-    });
-    this.memory.events.emit();
-    return { ...ticket };
+  createTicket(input: unknown, authorization?: string): Promise<Ticket> {
+    return this.boarding.board(input, authorization);
   }
 
   myTickets(authorization?: string): Ticket[] {
@@ -116,26 +61,7 @@ export class MicrosService {
   }
 
   decide(id: string, input: unknown, authorization?: string) {
-    const actor = this.auth.requireDriver(authorization);
-    const req = this.memory.reqs.find((item) => item.id === id);
-    if (!req) throw new NotFoundException('Solicitud de abordaje no encontrada.');
-    const bus = this.driverBus(req.busId, authorization);
-    const body = objectBody(input);
-    if (typeof body.accept !== 'boolean') {
-      throw new BadRequestException('La decisión debe ser un booleano.');
-    }
-    if (body.accept) {
-      this.available(bus);
-      if (bus.occupancy >= bus.max) {
-        throw new BadRequestException('Unidad llena: admisión bloqueada.');
-      }
-      changeOccupancy(this.memory, bus, bus.occupancy + 1, 'subida', actor.userId, req.id);
-    }
-    const ticket = this.memory.tickets.find((item) => item.id === req.ticketId);
-    if (ticket) ticket.status = body.accept ? 'abordado' : 'rechazado';
-    this.memory.reqs.splice(this.memory.reqs.indexOf(req), 1);
-    this.memory.events.emit();
-    return { ok: true };
+    return this.boarding.decide(id, input, authorization);
   }
 
   disembark(id: string, authorization?: string): Bus {
@@ -248,8 +174,8 @@ export class MicrosService {
       throw new BadRequestException('Selecciona otra unidad de rescate.');
     }
     this.sameLine(bus, rescue);
-    this.available(rescue);
-    const capacity = rescue.max - rescue.occupancy - this.pending(rescue.id);
+    this.boarding.available(rescue);
+    const capacity = rescue.max - rescue.occupancy - this.memory.pendingSeats(rescue.id);
     if (capacity <= 0) throw new BadRequestException('La unidad de rescate no tiene cupo.');
     const passengers = Math.min(bus.occupancy, capacity);
     if (passengers === 0) throw new BadRequestException('No hay pasajeros para trasladar.');
@@ -285,16 +211,16 @@ export class MicrosService {
   restTransfer(id: string, input: unknown, authorization?: string): LedgerEntry {
     const actor = this.auth.requireDriver(authorization, id);
     const bus = this.bus(id);
-    this.available(bus);
+    this.boarding.available(bus);
     const body = objectBody(input);
     const outgoing = this.bus(text(body.toId));
     if (outgoing.id === bus.id) throw new BadRequestException('Selecciona otra unidad saliente.');
     this.sameLine(bus, outgoing);
-    this.available(outgoing);
+    this.boarding.available(outgoing);
     if (body.creditedTo !== 'descanso' && body.creditedTo !== 'saliente') {
       throw new BadRequestException('Selecciona el destino del cobro.');
     }
-    if (outgoing.occupancy + this.pending(outgoing.id) + bus.occupancy > outgoing.max) {
+    if (outgoing.occupancy + this.memory.pendingSeats(outgoing.id) + bus.occupancy > outgoing.max) {
       throw new BadRequestException('La unidad saliente no tiene cupo para todos los pasajeros.');
     }
     const passengers = bus.occupancy;

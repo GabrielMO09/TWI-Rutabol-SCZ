@@ -15,8 +15,8 @@ Dockerfile text eol=lf
 *.json text eol=lf
 *.css text eol=lf
 
-# DNS BIND9
-dns/** text eol=lf
+# Infraestructura (scripts y DNS se montan en contenedores Linux)
+infrastructure/** text eol=lf
 
 # Scripts
 *.sh text eol=lf

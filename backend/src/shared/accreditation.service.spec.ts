@@ -16,17 +16,17 @@ describe('Acreditación y tarifas', () => {
     jest.restoreAllMocks();
   });
 
-  it('exige correo confirmado antes de aprobar y aplica vigencia de 180 días', () => {
+  it('exige correo confirmado antes de aprobar y aplica vigencia de 180 días', async () => {
     const userId = 'lucia.vaca@upds.edu.bo';
-    const request = context.accreditation.request(userId, {
+    const request = await context.accreditation.request(userId, {
       institution: 'UPDS', code: userId, institutionalCode: 'MAT-101',
     });
     expect(context.accreditation.profile(userId).fareCategory).toBe('general');
-    expect(() => context.accreditation.decision(actor, request.accreditation.id, {
+    await expect(context.accreditation.decision(actor, request.accreditation.id, {
       status: 'aprobada',
-    })).toThrow('Primero debe confirmarse el correo institucional.');
-    context.accreditation.confirmEmail(userId, { code: request.devCode });
-    const result = context.accreditation.decision(actor, request.accreditation.id, {
+    })).rejects.toThrow('Primero debe confirmarse el correo institucional.');
+    await context.accreditation.confirmEmail(userId, { code: request.devCode });
+    const result = await context.accreditation.decision(actor, request.accreditation.id, {
       status: 'aprobada',
     });
     expect(context.accreditation.profile(userId).fareCategory).toBe('universitario');
@@ -37,19 +37,19 @@ describe('Acreditación y tarifas', () => {
     expect(context.accreditation.profile(userId).fareCategory).toBe('general');
   });
 
-  it('observada y rechazada siempre pagan tarifa general', () => {
+  it('observada y rechazada siempre pagan tarifa general', async () => {
     const userId = 'estudiante@upds.edu.bo';
     const id = context.accreditation.get(userId)!.id;
     for (const status of ['observada', 'rechazada']) {
-      context.accreditation.decision(actor, id, { status, note: 'Revisar documento.' });
+      await context.accreditation.decision(actor, id, { status, note: 'Revisar documento.' });
       expect(context.accreditation.profile(userId).fareCategory).toBe('general');
     }
   });
 
-  it('rechaza códigos duplicados de otro usuario', () => {
-    expect(() => context.accreditation.request('lucia.vaca@upds.edu.bo', {
+  it('rechaza códigos duplicados de otro usuario', async () => {
+    await expect(context.accreditation.request('lucia.vaca@upds.edu.bo', {
       institution: 'UPDS', code: 'ESTUDIANTE@upds.edu.bo', institutionalCode: 'MAT-101',
-    })).toThrow('Ya existe una cuenta con esos datos de identificación.');
+    })).rejects.toThrow('Ya existe una cuenta con esos datos de identificación.');
   });
 
   it('usa el dominio de la institución elegida y rechaza subdominios', async () => {
@@ -58,25 +58,25 @@ describe('Acreditación y tarifas', () => {
     });
     const userId = 'lucia.vaca@upds.edu.bo';
     const input = { institution: item.id, institutionalCode: 'MAT-101' };
-    expect(() => context.accreditation.request(userId, { ...input, code: userId }))
-      .toThrow('Usa tu correo institucional @prueba.edu.bo.');
-    expect(() => context.accreditation.request(userId, { ...input, code: 'lucia@mail.prueba.edu.bo' }))
-      .toThrow('Usa tu correo institucional @prueba.edu.bo.');
-    expect(context.accreditation.request(userId, { ...input, code: 'lucia@prueba.edu.bo' }).accreditation)
+    await expect(context.accreditation.request(userId, { ...input, code: userId }))
+      .rejects.toThrow('Usa tu correo institucional @prueba.edu.bo.');
+    await expect(context.accreditation.request(userId, { ...input, code: 'lucia@mail.prueba.edu.bo' }))
+      .rejects.toThrow('Usa tu correo institucional @prueba.edu.bo.');
+    expect((await context.accreditation.request(userId, { ...input, code: 'lucia@prueba.edu.bo' })).accreditation)
       .toMatchObject({ institutionId: item.id, code: 'lucia@prueba.edu.bo', emailVerified: false });
   });
 
-  it('actualiza tarifas e historial sin mutar entradas anteriores', () => {
+  it('actualiza tarifas e historial sin mutar entradas anteriores', async () => {
     const previous = context.fares.current();
-    const next = context.fares.update(actor, {
+    const next = await context.fares.update(actor, {
       general: 4, universitario: 1.2, reason: 'Actualización municipal.',
     });
     expect(next.general).toBe(4);
     expect(context.fares.history().history[0]).toEqual(previous);
     expect(context.fares.history().history).toHaveLength(2);
-    expect(() => context.fares.update(actor, {
+    await expect(context.fares.update(actor, {
       escolar: 0, reason: 'Valor incorrecto.',
-    })).toThrow();
+    })).rejects.toThrow();
     expect(context.fares.history().history).toHaveLength(2);
   });
 });

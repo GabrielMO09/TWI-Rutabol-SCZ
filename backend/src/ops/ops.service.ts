@@ -1,5 +1,6 @@
 import {
   BadRequestException, Injectable, NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { AuthService } from '../auth/auth.service';
 import { CredentialsService } from '../credentials/credentials.service';
@@ -11,9 +12,14 @@ import { FaresService } from '../shared/fares.service';
 import { NotificationsService } from '../shared/notifications.service';
 import { changeOccupancy } from './occupancy';
 import { integer, position } from './validation';
+import { IncidentRepository } from '../shared/incident.repository';
+import { serial } from '../shared/serial';
+import { fareStrategy } from '../shared/fare.strategies';
 
 @Injectable()
 export class OpsService {
+  private readonly queue = serial();
+
   constructor(
     private readonly memory: MemoryService,
     private readonly auth: AuthService,
@@ -21,6 +27,7 @@ export class OpsService {
     private readonly fares: FaresService,
     private readonly notifications: NotificationsService,
     private readonly credentials: CredentialsService,
+    @Optional() private readonly incidentRepository?: IncidentRepository,
   ) {}
 
   private bus(id: string): Bus {
@@ -144,23 +151,24 @@ export class OpsService {
       }
       this.operational(bus);
       // RN-03/RN-04: un beneficio solo se concede con credencial vigente y acreditación aprobada.
-      let fareReason = 'Tarifa general en efectivo';
-      if (category !== 'general') {
+      const strategy = fareStrategy(category, this.fares);
+      // Sin QR no hay categoría acreditada; la tarifa general no lo necesita.
+      let accredited: Ticket['category'] | undefined;
+      if (!strategy.allows(accredited)) {
         const proof = this.credentials.verify({ token: objectBody(input).token });
-        if (!proof.valid || proof.fareCategory !== category) {
+        accredited = proof.valid ? proof.fareCategory : undefined;
+        if (!strategy.allows(accredited)) {
           throw new BadRequestException(
             'La tarifa preferencial exige la credencial QR vigente de un pasajero con acreditación aprobada.');
         }
-        fareReason = 'Tarifa en efectivo con credencial acreditada';
       }
-      const pending = this.memory.reqs.filter((item) => item.busId === id).length;
-      if (bus.occupancy + pending >= bus.max) {
+      if (bus.occupancy + this.memory.pendingSeats(id) >= bus.max) {
         throw new BadRequestException('La unidad está llena. Elige otro micro.');
       }
       const ticket: Ticket = {
         id: this.memory.nextId('T'), busId: id, line: bus.line, internal: bus.internal,
-        fare: this.fares.amount(category), category,
-        fareReason,
+        fare: strategy.price(), category,
+        fareReason: strategy.cashReason,
         method: 'Efectivo', at: Date.now(), status: 'abordado',
         receiptNo: this.memory.nextReceipt(),
       };
@@ -236,7 +244,11 @@ export class OpsService {
     return structuredClone([...this.memory.incidents].reverse());
   }
 
-  updateIncident(actor: Profile, id: string, input: unknown): Incident {
+  updateIncident(actor: Profile, id: string, input: unknown): Promise<Incident> {
+    return this.queue(() => this.changeIncident(actor, id, input));
+  }
+
+  private async changeIncident(actor: Profile, id: string, input: unknown): Promise<Incident> {
     try {
       const item = this.memory.incidents.find((incident) => incident.id === id);
       if (!item) throw new NotFoundException('Incidente no encontrado.');
@@ -245,9 +257,13 @@ export class OpsService {
         throw new BadRequestException('El estado del incidente no es válido.');
       }
       if (item.status === status) return structuredClone(item);
-      item.status = status;
-      item.updatedAt = Date.now();
-      item.history.push({ at: item.updatedAt, status, by: actor.userId });
+      this.bus(item.busId);
+      const at = Date.now();
+      const next: Incident = {
+        ...item, status, updatedAt: at, history: [...item.history, { at, status, by: actor.userId }],
+      };
+      await this.incidentRepository?.save(next);
+      Object.assign(item, next);
       if (status === 'resuelto') {
         for (let index = this.memory.alerts.length - 1; index >= 0; index -= 1) {
           const alert = this.memory.alerts[index];

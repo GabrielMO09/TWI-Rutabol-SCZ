@@ -16,6 +16,7 @@ import type { Observable } from 'rxjs';
 import { Roles } from './auth/roles.guard';
 import type { AuthRequest } from './auth/roles.guard';
 import { MemoryService } from './micros/memory.service';
+import { AccreditationFacade } from './shared/accreditation.facade';
 import { AccreditationService } from './shared/accreditation.service';
 import { WalletService } from './shared/wallet.service';
 import { FaresService } from './shared/fares.service';
@@ -62,6 +63,7 @@ export class PublicController {
 export class PassengerController {
   constructor(
     private readonly accreditation: AccreditationService,
+    private readonly accreditations: AccreditationFacade,
     private readonly wallet: WalletService,
     private readonly credentials: CredentialsService,
   ) {}
@@ -73,9 +75,7 @@ export class PassengerController {
 
   @Post('accreditation/request')
   async requestAccreditation(@Req() request: AuthRequest, @Body() body: unknown) {
-    const fields = this.accreditation.prepare(request.profile.userId, body);
-    await this.accreditation.verifyEnrollment(fields);
-    return this.accreditation.startRequest(request.profile.userId, fields);
+    return this.accreditations.request(request.profile.userId, body);
   }
 
   @Post('accreditation/confirm-email')

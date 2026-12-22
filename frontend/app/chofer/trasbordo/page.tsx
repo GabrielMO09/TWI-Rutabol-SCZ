@@ -56,7 +56,7 @@ export default function Trasbordo() {
         </p>
 
         {!emergency ? (
-          <button className="psj-btn psj-btn-danger psj-btn-lg w-full" onClick={() => startEmergency(bus.id)}>
+          <button className="psj-btn psj-btn-danger psj-btn-lg w-full" onClick={() => run(() => startEmergency(bus.id), "Emergencia activada.")}>
             <Siren size={22} />
             Activar emergencia
           </button>
@@ -84,7 +84,7 @@ export default function Trasbordo() {
               <Ticket size={22} />
               Generar pases y trasladar
             </button>
-            <button className="psj-btn psj-btn-outline" onClick={() => resolveEmergency(bus.id)}>
+            <button className="psj-btn psj-btn-outline" onClick={() => run(() => resolveEmergency(bus.id), "Emergencia cerrada.")}>
               Cerrar emergencia y volver al servicio
             </button>
           </div>

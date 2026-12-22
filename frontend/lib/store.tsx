@@ -259,7 +259,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     () => ({
       ...driver,
       alerts: pub.alerts,
-      incidents: pub.incidents.length ? pub.incidents : driver.incidents,
+      // La vista pública no trae la descripción: el chofer usa los incidentes de su propia unidad.
+      incidents: profile?.role === "chofer" ? driver.incidents : pub.incidents,
       tickets,
       buses: pub.buses.map((b) => ({
         ...b,
@@ -269,7 +270,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           : posAt(paths[b.line] ?? [], b.progress) ?? b.pos,
       })),
     }),
-    [pub, driver, tickets, paths],
+    [pub, driver, tickets, paths, profile],
   );
 
   const clearSession = () => {

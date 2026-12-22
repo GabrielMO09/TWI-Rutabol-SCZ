@@ -1,14 +1,19 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Optional } from '@nestjs/common';
 import { MemoryService } from '../micros/memory.service';
 import type { Category, Fares, Profile } from '../micros/models';
 import { money, objectBody, requiredText } from '../micros/input';
 import { AuditService } from './audit.service';
+import { FareRepository } from './operative.repository';
+import { serial } from './serial';
 
 @Injectable()
 export class FaresService {
+  private readonly queue = serial();
+
   constructor(
     private readonly memory: MemoryService,
     private readonly audit: AuditService,
+    @Optional() private readonly repository?: FareRepository,
   ) {}
 
   current(): Fares {
@@ -23,7 +28,11 @@ export class FaresService {
     return { current: this.current(), history: structuredClone(this.memory.fareHistory) };
   }
 
-  update(actor: Profile, input: unknown): Fares {
+  update(actor: Profile, input: unknown): Promise<Fares> {
+    return this.queue(() => this.apply(actor, input));
+  }
+
+  private async apply(actor: Profile, input: unknown): Promise<Fares> {
     try {
       const body = objectBody(input);
       const reason = requiredText(body.reason, 'El motivo', 5);
@@ -37,6 +46,7 @@ export class FaresService {
       }
       if (!changed) throw new BadRequestException('Indica al menos una tarifa.');
       next.validFrom = Date.now();
+      await this.repository?.add(next);
       this.memory.fareHistory.push(next);
       this.audit.log(actor, 'tarifas.actualizar', 'tarifas', 'ok', reason);
       return { ...next };

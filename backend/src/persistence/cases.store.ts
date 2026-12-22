@@ -1,10 +1,9 @@
 import type { DatabaseService } from '../database/database.service';
 import type { MemoryService } from '../micros/memory.service';
 import type { Accreditation, Claim } from '../micros/models';
+import { PgAccreditationRepository } from './pg-accreditation.repository';
+import { CLAIM_TO_DB } from './pg-claim.repository';
 
-const CLAIM_TO_DB: Record<Claim['status'], string> = {
-  recibido: 'recibido', 'en-revision': 'en_revision', resuelto: 'resuelto', rechazado: 'rechazado',
-};
 const CLAIM_FROM_DB = Object.fromEntries(
   Object.entries(CLAIM_TO_DB).map(([key, value]) => [value, key]),
 ) as Record<string, Claim['status']>;
@@ -12,43 +11,18 @@ const CLAIM_FROM_DB = Object.fromEntries(
 /** Acreditación estudiantil y reclamos. */
 export class CasesStore {
   private readonly accreditations = new Map<string, string>();
-  private readonly claims = new Map<string, string>();
-  private readonly claimHistory = new Map<string, number>();
 
-  constructor(private readonly db: DatabaseService, private readonly memory: MemoryService) {}
+  private readonly repository: PgAccreditationRepository;
+
+  constructor(private readonly db: DatabaseService, private readonly memory: MemoryService) {
+    this.repository = new PgAccreditationRepository(db);
+  }
 
   async hydrate() {
-    const rows = await this.db.query<{
-      ref_app: string; identificador: string; nivel: 'secundario' | 'universitario'; institucion: string;
-      rude: string | null; correo_institucional: string | null; estado: Accreditation['status'];
-      correo_verificado: boolean; vigencia_hasta: Date | null; nota: string | null;
-      fecha_solicitud: Date; fecha_resolucion: Date | null;
-      id_institucion: string | null; codigo_institucional: string | null;
-    }>(
-      `SELECT DISTINCT ON (e.id_estudiante) s.ref_app,us.identificador,e.nivel,e.institucion_nombre AS institucion,e.rude,
-              e.id_institucion,e.codigo_institucional,e.correo_institucional,s.estado,s.correo_verificado,s.vigencia_hasta,s.nota,
-              s.fecha_solicitud,s.fecha_resolucion
-         FROM rutabol.solicitud_validacion s
-         JOIN rutabol.estudiante e ON e.id_estudiante=s.id_estudiante
-         JOIN rutabol.usuario us ON us.id_usuario=e.id_usuario
-        ORDER BY e.id_estudiante,s.fecha_solicitud DESC,s.id_solicitud DESC`,
-    );
-    for (const row of rows.rows) {
-      this.memory.adopt(row.ref_app);
-      // Lo guardado manda sobre los datos de demostración del arranque.
-      const old = this.memory.accreditations.findIndex((item) => item.userId === row.identificador);
+    for (const item of await this.repository.findLatest()) {
+      this.memory.adopt(item.id);
+      const old = this.memory.accreditations.findIndex((other) => other.userId === item.userId);
       if (old >= 0) this.memory.accreditations.splice(old, 1);
-      const item: Accreditation = {
-        id: row.ref_app, userId: row.identificador,
-        type: row.nivel === 'secundario' ? 'escolar' : 'universitario', institution: row.institucion,
-        ...(row.id_institucion === null ? {} : { institutionId: String(row.id_institucion) }),
-        ...(row.codigo_institucional ? { institutionalCode: row.codigo_institucional } : {}),
-        code: row.rude ?? row.correo_institucional ?? '', status: row.estado,
-        emailVerified: row.correo_verificado, requestedAt: row.fecha_solicitud.getTime(),
-        ...(row.vigencia_hasta ? { validUntil: row.vigencia_hasta.getTime() } : {}),
-        ...(row.nota ? { note: row.nota } : {}),
-        ...(row.fecha_resolucion ? { decidedAt: row.fecha_resolucion.getTime() } : {}),
-      };
       this.memory.accreditations.push(item);
       this.accreditations.set(item.id, this.accreditationPrint(item));
     }
@@ -92,15 +66,11 @@ export class CasesStore {
         ...(row.monto ? { refund: row.monto } : {}),
       };
       this.memory.claims.push(claim);
-      this.claims.set(claim.id, this.claimPrint(claim));
-      this.claimHistory.set(claim.id, history.length);
     }
   }
 
   private accreditationPrint = (item: Accreditation) =>
     JSON.stringify([item.status, item.emailVerified, item.validUntil ?? null, item.note ?? null, item.decidedAt ?? null]);
-  private claimPrint = (claim: Claim) =>
-    JSON.stringify([claim.status, claim.response ?? null, claim.refund ?? 0, claim.history.length]);
 
   async runAccreditations() {
     const items = this.memory.accreditations.filter(
@@ -109,89 +79,9 @@ export class CasesStore {
     if (!items.length) return;
     await this.db.tx(async (client) => {
       for (const item of items) {
-        // Solo una solicitud nueva escribe al estudiante: una decisión o confirmación posterior
-        // no vuelve a validar contra un dominio que pudo cambiar desde el alta.
-        if (!this.accreditations.has(item.id)) {
-          const level = item.type === 'escolar' ? 'secundario' : 'universitario';
-          // Solo el vínculo: el registro oficial del estudiante vive en registro_academico.
-          await client.query(
-            `INSERT INTO rutabol.estudiante(id_usuario,id_institucion,institucion_nombre,nivel,rude,
-                                            codigo_institucional,correo_institucional)
-             SELECT id_usuario,$2,$3,$4,$5,$6,$7 FROM rutabol.usuario WHERE identificador=$1
-             ON CONFLICT (id_usuario) DO UPDATE SET id_institucion=EXCLUDED.id_institucion,
-               institucion_nombre=EXCLUDED.institucion_nombre,nivel=EXCLUDED.nivel,
-               rude=EXCLUDED.rude,codigo_institucional=EXCLUDED.codigo_institucional,
-               correo_institucional=EXCLUDED.correo_institucional`,
-            [
-              item.userId, item.institutionId ?? null, item.institution.slice(0, 180), level,
-              item.type === 'escolar' ? item.code : null,
-              item.type === 'universitario' ? item.institutionalCode ?? item.code : null,
-              item.type === 'universitario' ? item.code : null,
-            ],
-          );
-        }
-        // Una nueva solicitud reemplaza a la anterior: se cierra la que siga abierta.
-        await client.query(
-          `UPDATE rutabol.solicitud_validacion s
-              SET estado=CASE WHEN s.estado='aprobada' THEN 'revocada' ELSE 'vencida' END,
-                  fecha_resolucion=coalesce(s.fecha_resolucion,now())
-             FROM rutabol.estudiante e JOIN rutabol.usuario u ON u.id_usuario=e.id_usuario
-            WHERE s.id_estudiante=e.id_estudiante AND u.identificador=$1 AND s.ref_app<>$2
-              AND s.estado IN ('pendiente','aprobada')`,
-          [item.userId, item.id],
-        );
-        await client.query(
-          `INSERT INTO rutabol.solicitud_validacion(ref_app,id_estudiante,fecha_solicitud,estado,correo_verificado,
-                                                    fecha_resolucion,nota,vigencia_hasta)
-           SELECT $2,e.id_estudiante,to_timestamp($3/1000.0),$4,$5,to_timestamp($6/1000.0),$7,to_timestamp($8/1000.0)
-             FROM rutabol.estudiante e JOIN rutabol.usuario u ON u.id_usuario=e.id_usuario WHERE u.identificador=$1
-           ON CONFLICT (ref_app) DO UPDATE SET estado=EXCLUDED.estado,correo_verificado=EXCLUDED.correo_verificado,
-             fecha_resolucion=EXCLUDED.fecha_resolucion,nota=EXCLUDED.nota,vigencia_hasta=EXCLUDED.vigencia_hasta`,
-          [
-            item.userId, item.id, item.requestedAt, item.status, item.emailVerified,
-            item.decidedAt ?? null, item.note ?? null, item.validUntil ?? null,
-          ],
-        );
+        await this.repository.write(client, item, !this.accreditations.has(item.id));
       }
     });
     for (const item of items) this.accreditations.set(item.id, this.accreditationPrint(item));
-  }
-
-  async runClaims() {
-    const claims = this.memory.claims.filter((item) => this.claims.get(item.id) !== this.claimPrint(item));
-    if (!claims.length) return;
-    await this.db.tx(async (client) => {
-      for (const claim of claims) {
-        await client.query(
-          `INSERT INTO rutabol.reclamo(ref_app,id_usuario,id_linea,id_unidad,id_transaccion,descripcion,evidencia,
-                                       fecha_hecho,fecha,actualizado_en,estado,respuesta,monto_reembolso)
-           SELECT $1,(SELECT id_usuario FROM rutabol.usuario WHERE identificador=$2),l.id_linea,u.id_unidad,
-                  (SELECT id_transaccion FROM rutabol.transaccion_pago WHERE ref_app=$3),$4,$5,
-                  to_timestamp($6/1000.0),to_timestamp($7/1000.0),to_timestamp($8/1000.0),$9,$10,$11
-             FROM rutabol.unidad_transporte u JOIN rutabol.linea l ON l.id_linea=u.id_linea
-            WHERE l.numero=$12 AND u.numero_interno=$13
-           ON CONFLICT (ref_app) DO UPDATE SET estado=EXCLUDED.estado,respuesta=EXCLUDED.respuesta,
-             monto_reembolso=EXCLUDED.monto_reembolso,actualizado_en=EXCLUDED.actualizado_en`,
-          [
-            claim.id, claim.userId, claim.ticketId ?? null, claim.description, claim.evidence ?? null,
-            claim.tripAt, claim.at, claim.updatedAt, CLAIM_TO_DB[claim.status], claim.response ?? null,
-            claim.refund ?? null, claim.line, claim.internal,
-          ],
-        );
-        for (const entry of claim.history.slice(this.claimHistory.get(claim.id) ?? 0)) {
-          await client.query(
-            `INSERT INTO rutabol.seguimiento_reclamo(id_reclamo,id_administrador,estado_nuevo,accion,fecha)
-             SELECT r.id_reclamo,(SELECT id_usuario FROM rutabol.usuario WHERE identificador=$2),$3,$4,
-                    to_timestamp($5/1000.0)
-               FROM rutabol.reclamo r WHERE r.ref_app=$1`,
-            [claim.id, entry.by, CLAIM_TO_DB[entry.status], entry.note ?? '', entry.at],
-          );
-        }
-      }
-    });
-    for (const claim of claims) {
-      this.claims.set(claim.id, this.claimPrint(claim));
-      this.claimHistory.set(claim.id, claim.history.length);
-    }
   }
 }

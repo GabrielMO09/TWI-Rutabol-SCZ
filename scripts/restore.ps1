@@ -16,7 +16,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 $repoRoot = Split-Path -Parent $scriptDir
-$sourceDb = 'rutabol_scz'
+$appRoles = @{
+    rutabol_scz = @('DB_APP_USER', 'rutabol_app')
+    registro_academico = @('DB_ACADEMICO_USER', 'academico_app')
+    registro_transporte = @('DB_TRANSPORTE_USER', 'transporte_app')
+}
 $exitCode = 0
 
 function Find-PgTool([string]$Name) {
@@ -45,26 +49,13 @@ function Invoke-PgQuery([string]$Database, [string]$Sql) {
     return $result
 }
 
+# Filas de cada tabla de la base: sirve igual para las tres.
 $countSql = @'
-SELECT count(*) FROM rutabol.usuario
-UNION ALL SELECT count(*) FROM rutabol.tarjeta_credicard
-UNION ALL SELECT count(*) FROM rutabol.movimiento_saldo
-UNION ALL SELECT count(*) FROM rutabol.transaccion_pago
-UNION ALL SELECT count(*) FROM rutabol.auditoria;
-'@
-
-# Una sola sentencia usa la misma instantanea para los cinco conteos.
-# ORDER BY fija el orden de salida para compararlos por nombre.
-$countSql = @'
-SELECT total
-FROM (
-    SELECT 1 AS orden, count(*) AS total FROM rutabol.usuario
-    UNION ALL SELECT 2, count(*) FROM rutabol.tarjeta_credicard
-    UNION ALL SELECT 3, count(*) FROM rutabol.movimiento_saldo
-    UNION ALL SELECT 4, count(*) FROM rutabol.transaccion_pago
-    UNION ALL SELECT 5, count(*) FROM rutabol.auditoria
-) AS conteos
-ORDER BY orden;
+SELECT table_schema || '.' || table_name || '=' ||
+       (xpath('/row/c/text()', query_to_xml(format('select count(*) c from %I.%I', table_schema, table_name), false, true, '')))[1]::text
+FROM information_schema.tables
+WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema')
+ORDER BY 1;
 '@
 
 $previousPassword = $env:PGPASSWORD
@@ -75,8 +66,18 @@ try {
     if ($TargetDb -cin @('postgres', 'template0', 'template1')) {
         throw 'Seleccione una base de datos de Rutabol.'
     }
-    if ($TargetDb -ceq $sourceDb -and -not $Force) {
-        throw "Restaurar sobre $sourceDb requiere -Force explicito."
+    # El nombre que pone backup.ps1 dice de que base salio la copia.
+    $sourceDb = 'rutabol_scz'
+    if ((Split-Path -Leaf $BackupFile) -cmatch '^(rutabol_scz|registro_academico|registro_transporte)_') {
+        $sourceDb = $Matches[1]
+    }
+    if ($appRoles.ContainsKey($TargetDb)) {
+        if ($TargetDb -cne $sourceDb) {
+            throw "La copia es de $sourceDb y no puede restaurarse sobre $TargetDb."
+        }
+        if (-not $Force) {
+            throw "Restaurar sobre $TargetDb requiere -Force explicito."
+        }
     }
     if (-not (Test-Path -LiteralPath $BackupFile -PathType Leaf)) {
         throw 'El archivo de respaldo no existe.'
@@ -93,7 +94,7 @@ try {
     $envPath = Join-Path $repoRoot 'backend\.env'
     if (Test-Path -LiteralPath $envPath -PathType Leaf) {
         foreach ($line in Get-Content -LiteralPath $envPath -Encoding UTF8) {
-            if ($line -match '^\s*(DB_HOST|DB_PORT|DB_NAME|DB_OWNER_USER|DB_OWNER_PASSWORD|DB_SSL)\s*=\s*(.*)$') {
+            if ($line -match '^\s*(DB_HOST|DB_PORT|DB_NAME|DB_OWNER_USER|DB_OWNER_PASSWORD|DB_SSL|DB_APP_USER|DB_ACADEMICO_USER|DB_TRANSPORTE_USER)\s*=\s*(.*)$') {
                 $key = $Matches[1]
                 $value = $Matches[2].Trim()
                 if ($value -match '^([''"])(.*?)\1\s*(?:#.*)?$') {
@@ -106,8 +107,12 @@ try {
         }
     }
 
-    if ((Get-DbSetting 'DB_NAME' $sourceDb) -cne $sourceDb) {
-        throw "DB_NAME debe indicar el origen $sourceDb. Use -TargetDb para el destino."
+    if ((Get-DbSetting 'DB_NAME' 'rutabol_scz') -cne 'rutabol_scz') {
+        throw 'DB_NAME debe indicar el origen rutabol_scz. Use -TargetDb para el destino.'
+    }
+    $appRole = Get-DbSetting $appRoles[$sourceDb][0] $appRoles[$sourceDb][1]
+    if ($appRole -cnotmatch '\A[a-z_][a-z0-9_]{0,62}\z') {
+        throw "El rol de aplicacion de $sourceDb no es un nombre valido."
     }
     $connection = @(
         '-w', '-h', (Get-DbSetting 'DB_HOST' '127.0.0.1'),
@@ -170,25 +175,29 @@ SELECT EXISTS (
         throw "pg_restore fallo (codigo $LASTEXITCODE). Revise el archivo, los roles y los permisos del destino."
     }
 
-    $targetCounts = @(Invoke-PgQuery $TargetDb $countSql)
-    $labels = @('usuarios', 'tarjetas', 'movimientos', 'tickets', 'auditoria')
-    if ($targetCounts.Count -ne $labels.Count) {
-        throw 'La consulta del destino no devolvio los cinco conteos esperados.'
-    }
+    # La copia no lleva los permisos de la base: cada rol vuelve a entrar solo a la suya.
+    [void](Invoke-PgQuery 'postgres' `
+        "REVOKE CONNECT ON DATABASE $TargetDb FROM PUBLIC; GRANT CONNECT ON DATABASE $TargetDb TO $appRole;")
 
-    $canCompare = $sourceCounts.Count -eq $labels.Count
-    $results = for ($i = 0; $i -lt $labels.Count; $i++) {
+    $targetCounts = @(Invoke-PgQuery $TargetDb $countSql)
+    if (-not $targetCounts.Count) {
+        throw 'La base restaurada no tiene tablas.'
+    }
+    $origin = @{}
+    foreach ($row in $sourceCounts) { $table, $total = $row -split '=', 2; $origin[$table] = $total }
+    $results = foreach ($row in $targetCounts) {
+        $table, $total = $row -split '=', 2
         $sourceValue = 'N/D'
         $status = 'Sin comparacion'
-        if ($canCompare) {
-            $sourceValue = $sourceCounts[$i]
+        if ($origin.ContainsKey($table)) {
+            $sourceValue = $origin[$table]
             $status = 'Igual'
-            if ($sourceValue -ne $targetCounts[$i]) { $status = 'Difiere' }
+            if ($sourceValue -ne $total) { $status = 'Difiere' }
         }
         [pscustomobject]@{
-            Entidad = $labels[$i]
+            Tabla = $table
             OrigenAntes = $sourceValue
-            Destino = $targetCounts[$i]
+            Destino = $total
             Comparacion = $status
         }
     }

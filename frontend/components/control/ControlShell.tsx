@@ -19,6 +19,7 @@ import {
   ChevronRight,
   Ellipsis,
   FileDown,
+  GraduationCap,
   House,
   LayoutDashboard,
   LoaderCircle,
@@ -596,6 +597,11 @@ export default function ControlShell({
           href: "/control/usuarios",
           label: "Usuarios",
           icon: Users,
+        },
+        {
+          href: "/control/registros",
+          label: "Registros académicos",
+          icon: GraduationCap,
         },
         {
           href: "/control/auditoria",

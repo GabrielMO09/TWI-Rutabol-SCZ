@@ -6,12 +6,15 @@ import type { AuditEntry } from "@/components/control/types";
 import { Chip, Empty, Page, QueryState, Table, date, text } from "@/components/control/ui";
 
 export default function AuditPage() {
-  const query = useFetch<AuditEntry[]>("/control/audit?limit=200");
+  const query = useFetch<AuditEntry[]>("/control/audit?limit=500");
   const [search, setSearch] = useState("");
   const [result, setResult] = useState("");
+  const [account, setAccount] = useState("");
+  const accounts = [...new Set((query.data ?? []).map((entry) => entry.actorId))].sort();
   const needle = search.trim().toLocaleLowerCase("es-BO");
   const entries = (query.data ?? []).filter((entry) =>
     (!result || entry.result === result)
+    && (!account || entry.actorId === account)
     && (!needle || [
       entry.actorId, text(entry.actorRole), entry.action, entry.target, entry.detail,
       date(entry.at), entry.result === "ok" ? "Correcto" : "Error",
@@ -19,8 +22,15 @@ export default function AuditPage() {
   ).sort((a, b) => b.at - a.at);
 
   return (
-    <Page title="Auditoría" subtitle="Últimos 200 registros de acciones y resultados del sistema.">
-      <div className="grid gap-3 sm:grid-cols-2">
+    <Page title="Auditoría" subtitle="Últimos 500 movimientos de todas las cuentas: accesos, pagos, operaciones y cambios.">
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div>
+          <label htmlFor="audit-account" className="psj-label">Cuenta</label>
+          <select id="audit-account" className="psj-input" value={account} onChange={(event) => setAccount(event.target.value)}>
+            <option value="">Todas las cuentas</option>
+            {accounts.map((id) => <option key={id} value={id}>{id}</option>)}
+          </select>
+        </div>
         <div>
           <label htmlFor="audit-search" className="psj-label">Buscar en los registros</label>
           <input id="audit-search" type="search" className="psj-input" value={search} onChange={(event) => setSearch(event.target.value)} />

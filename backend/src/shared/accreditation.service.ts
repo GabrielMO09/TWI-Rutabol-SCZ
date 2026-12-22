@@ -1,8 +1,10 @@
 import {
   BadRequestException,
   ConflictException,
+  Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { InstitutionsService } from '../institutions/institutions.service';
 import { MemoryService } from '../micros/memory.service';
@@ -10,20 +12,16 @@ import type { Accreditation, Profile } from '../micros/models';
 import { objectBody, requiredText, text } from '../micros/input';
 import { AuditService } from './audit.service';
 import { NotificationsService } from './notifications.service';
+import { ACCOUNT_CONFLICT, AccreditationRepository } from './accreditation.repository';
+import type { NewAccount } from './accreditation.repository';
+import { registrationEmail, strategyFor } from './accreditation.strategies';
 import { exposeDevCode, matchesCode, randomCode } from './security';
 
-export const ACCOUNT_CONFLICT = 'Ya existe una cuenta con esos datos de identificación.';
+export { ACCOUNT_CONFLICT };
 
-export function registrationEmail(value: unknown): string {
-  const email = requiredText(value, 'El correo electrónico', 5, 254).toLowerCase();
-  if (!/^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(email) ||
-    email.split('@')[0].length > 64) {
-    throw new BadRequestException('Ingresa un correo electrónico válido.');
-  }
-  return email;
-}
+export { registrationEmail };
 
-type RequestFields = Pick<Accreditation, 'type' | 'institution' | 'institutionId' | 'code' | 'institutionalCode'>;
+export type RequestFields = Pick<Accreditation, 'type' | 'institution' | 'institutionId' | 'code' | 'institutionalCode'>;
 
 @Injectable()
 export class AccreditationService {
@@ -32,27 +30,17 @@ export class AccreditationService {
     private readonly audit: AuditService,
     private readonly notifications: NotificationsService,
     private readonly institutions: InstitutionsService,
+    // Sin repositorio (modo legacy) guarda la sincronización de PersistenceService.
+    // @Inject explícito: con "| null" TypeScript emite Object y Nest no encontraría el proveedor.
+    @Optional() @Inject(AccreditationRepository) private readonly repository?: AccreditationRepository | null,
   ) {}
 
   prepareRequest(type: Accreditation['type'], input: unknown, exceptUserId?: string): RequestFields {
     const body = objectBody(input);
     const institution = this.institutions.resolve(
-      body.institution, type === 'escolar' ? 'colegio' : 'universidad',
+      body.institution, strategyFor(type).institutionType,
     );
-    const code = type === 'universitario'
-      ? registrationEmail(body.code) : requiredText(body.code, 'El código RUDE', 8, 20);
-    if (type === 'escolar' && !/^[A-Za-z0-9]{8,20}$/.test(code)) {
-      throw new BadRequestException('El código RUDE debe tener entre 8 y 20 caracteres alfanuméricos.');
-    }
-    if (type === 'universitario' &&
-      (!institution.emailDomain ||
-        ![institution.emailDomain, ...institution.extraDomains].includes(code.split('@')[1]))) {
-      throw new BadRequestException(institution.emailDomain
-        ? `Usa tu correo institucional @${institution.emailDomain}.`
-        : 'La universidad seleccionada no tiene un dominio de correo configurado.');
-    }
-    const institutionalCode = type === 'universitario'
-      ? requiredText(body.institutionalCode, 'El código institucional', 1, 70) : undefined;
+    const { code, institutionalCode } = strategyFor(type).codes(body, institution);
 
     const normalized = code.toLowerCase();
     if (
@@ -76,18 +64,6 @@ export class AccreditationService {
     return {
       type, institution: institution.name, institutionId: institution.id, code, institutionalCode,
     };
-  }
-
-  /** El estudiante debe existir y estar vigente en el registro académico de su institución. */
-  async verifyEnrollment(fields: RequestFields): Promise<void> {
-    const level = fields.type === 'escolar' ? 'secundario' : 'universitario';
-    const key = fields.type === 'escolar' ? fields.code : fields.code.toLowerCase();
-    if (!fields.institutionId ||
-      !await this.institutions.enrolled(fields.institutionId, level, key, fields.institutionalCode)) {
-      throw new BadRequestException(
-        'No encontramos tus datos vigentes en el registro académico de la institución. Revisa tu código y vuelve a intentar.',
-      );
-    }
   }
 
   effective(item: Accreditation): Accreditation {
@@ -140,14 +116,15 @@ export class AccreditationService {
     return this.prepareRequest(type, input, userId);
   }
 
-  request(userId: string, input: unknown) {
+  async request(userId: string, input: unknown) {
     return this.startRequest(userId, this.prepare(userId, input));
   }
 
-  startRequest(userId: string, fields: RequestFields): {
+  /** `account` es la cuenta nueva que debe guardarse junto con la solicitud. */
+  async startRequest(userId: string, fields: RequestFields, account?: NewAccount, note?: string): Promise<{
     accreditation: Accreditation;
     devCode?: string;
-  } {
+  }> {
     const accreditation: Accreditation = {
       ...fields,
       id: this.memory.nextId('AC'),
@@ -155,7 +132,10 @@ export class AccreditationService {
       status: 'pendiente',
       emailVerified: fields.type === 'escolar',
       requestedAt: Date.now(),
+      ...(note ? { note } : {}),
     };
+    // Primero la base: si falla, la memoria no cambia y la petición responde error.
+    await this.repository?.create(accreditation, account);
     const index = this.memory.accreditations.findIndex((item) => item.userId === userId);
     if (index >= 0) this.memory.accreditations.splice(index, 1, accreditation);
     else this.memory.accreditations.push(accreditation);
@@ -173,7 +153,7 @@ export class AccreditationService {
     return { accreditation: { ...accreditation }, ...(devCode && exposeDevCode() ? { devCode } : {}) };
   }
 
-  confirmEmail(userId: string, input: unknown): Accreditation {
+  async confirmEmail(userId: string, input: unknown): Promise<Accreditation> {
     const body = objectBody(input);
     const item = this.memory.accreditations.find((entry) => entry.userId === userId);
     const saved = this.memory.emailCodes.get(userId);
@@ -185,10 +165,15 @@ export class AccreditationService {
       if (saved.attempts >= 5) this.memory.emailCodes.delete(userId);
       throw new BadRequestException('El código de confirmación no es válido o expiró.');
     }
-    item.emailVerified = true;
+    await this.save(item, { emailVerified: true });
     this.memory.emailCodes.delete(userId);
     this.memory.events.emit();
     return this.effective(item);
+  }
+
+  private async save(item: Accreditation, changes: Partial<Accreditation>): Promise<void> {
+    await this.repository?.update({ ...item, ...changes }, { status: item.status, emailVerified: item.emailVerified });
+    Object.assign(item, changes);
   }
 
   list(status?: string): Accreditation[] {
@@ -201,7 +186,7 @@ export class AccreditationService {
       .filter((item) => !status || item.status === status);
   }
 
-  decision(actor: Profile, id: string, input: unknown): Accreditation {
+  async decision(actor: Profile, id: string, input: unknown): Promise<Accreditation> {
     try {
       const item = this.memory.accreditations.find((entry) => entry.id === id);
       if (!item) throw new NotFoundException('Acreditación no encontrada.');
@@ -210,16 +195,15 @@ export class AccreditationService {
       if (status !== 'aprobada' && status !== 'observada' && status !== 'rechazada') {
         throw new BadRequestException('La decisión no es válida.');
       }
-      if (status === 'aprobada' && item.type === 'universitario' && !item.emailVerified) {
-        throw new BadRequestException('Primero debe confirmarse el correo institucional.');
-      }
+      const blocker = status === 'aprobada' ? strategyFor(item.type).approvalBlocker(item) : undefined;
+      if (blocker) throw new BadRequestException(blocker);
       const note = body.note === undefined
         ? undefined
         : requiredText(body.note, 'La observación', 1, 1000);
-      item.status = status;
-      item.note = note;
-      item.decidedAt = Date.now();
-      item.validUntil = status === 'aprobada' ? Date.now() + 180 * 86400000 : undefined;
+      await this.save(item, {
+        status, note, decidedAt: Date.now(),
+        validUntil: status === 'aprobada' ? Date.now() + 180 * 86400000 : undefined,
+      });
       this.audit.log(actor, 'acreditacion.decidir', id, 'ok', `${status}. ${note ?? ''}`);
       this.notifications.push(
         item.userId,

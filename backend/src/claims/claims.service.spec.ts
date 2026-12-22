@@ -10,16 +10,16 @@ describe('Reclamos y devoluciones', () => {
 
   afterEach(() => context.close());
 
-  it('reembolsa por WalletService una sola vez al repetir la resolución', () => {
+  it('reembolsa por WalletService una sola vez al repetir la resolución', async () => {
     const passenger = context.accreditation.profile('7654321');
     const control = context.accreditation.profile('control@rutabol.bo');
-    const claim = context.claims.create(passenger, {
+    const claim = await context.claims.create(passenger, {
       line: '17', internal: '045', tripAt: Date.now() - 1000,
       description: 'No se respetó la parada solicitada.',
     });
     const body = { status: 'resuelto', response: 'Se verificó el reclamo.', refund: 3.5 };
-    const first = context.claims.update(control, claim.id, body);
-    expect(context.claims.update(control, claim.id, body)).toEqual(first);
+    const first = await context.claims.update(control, claim.id, body);
+    expect(await context.claims.update(control, claim.id, body)).toEqual(first);
     expect(context.wallet.get(passenger.userId).balance).toBe(33.5);
     expect(context.wallet.get(passenger.userId).movements).toEqual([
       expect.objectContaining({ type: 'devolucion', amount: 3.5, status: 'confirmado' }),
@@ -28,9 +28,9 @@ describe('Reclamos y devoluciones', () => {
     expect(context.memory.audit.filter((item) => item.action === 'reclamo.actualizar'))
       .toHaveLength(1);
     expect(context.claims.list('estudiante@upds.edu.bo')).toEqual([]);
-    context.claims.update(control, claim.id, { ...body, refund: 5 });
+    await context.claims.update(control, claim.id, { ...body, refund: 5 });
     expect(context.wallet.get(passenger.userId).balance).toBe(35);
-    expect(() => context.claims.update(control, claim.id, { ...body, refund: 2 })).toThrow();
+    await expect(context.claims.update(control, claim.id, { ...body, refund: 2 })).rejects.toThrow();
     expect(context.claims.list(passenger.userId)[0].history).toHaveLength(3);
   });
 
@@ -40,13 +40,13 @@ describe('Reclamos y devoluciones', () => {
       line: '17', internal: '045', tripAt: Date.now() - 1000,
       description: 'Descripción válida del reclamo.',
     };
-    expect(() => context.claims.create(passenger, { ...body, description: 'corto' })).toThrow();
-    expect(() => context.claims.create(passenger, { ...body, tripAt: Date.now() + 60000 })).toThrow();
+    await expect(context.claims.create(passenger, { ...body, description: 'corto' })).rejects.toThrow();
+    await expect(context.claims.create(passenger, { ...body, tripAt: Date.now() + 60000 })).rejects.toThrow();
     const token = `Bearer ${(await context.auth.loginPassenger({
       id: 'estudiante@upds.edu.bo', password: '123456',
     })).token}`;
-    const ticket = context.micros.createTicket({ busId: '17-045', idempotencyKey: 'ajeno' }, token);
-    expect(() => context.claims.create(passenger, { ...body, ticketId: ticket.id })).toThrow();
+    const ticket = await context.micros.createTicket({ busId: '17-045', idempotencyKey: 'ajeno' }, token);
+    await expect(context.claims.create(passenger, { ...body, ticketId: ticket.id })).rejects.toThrow();
     expect(context.memory.claims).toHaveLength(0);
   });
 });
