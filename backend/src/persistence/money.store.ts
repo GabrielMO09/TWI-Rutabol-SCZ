@@ -2,6 +2,7 @@ import type { DatabaseService } from '../database/database.service';
 import { maskCode } from '../micros/input';
 import type { MemoryService } from '../micros/memory.service';
 import { ensureCard, round, writeMovement, writeTicket } from './money.sql';
+import { fixText } from './repair-encoding';
 import type {
   Category, LedgerEntry, Movement, Pass, Recharge, Ticket, Wallet,
 } from '../micros/models';
@@ -149,7 +150,7 @@ export class MoneyStore {
       const ticket: Ticket = {
         id: row.ref_app, busId: `${row.linea}-${row.numero_interno}`, line: row.linea,
         internal: row.numero_interno, fare: row.monto, category: row.categoria,
-        fareReason: row.razon_tarifa ?? '', method: row.metodo === 'efectivo' ? 'Efectivo' : 'Credicard',
+        fareReason: fixText(row.razon_tarifa ?? ''), method: row.metodo === 'efectivo' ? 'Efectivo' : 'Credicard',
         at: row.fecha.getTime(), status: TICKET_FROM_DB[row.estado_abordaje] ?? 'pagado',
         receiptNo: row.numero_comprobante,
         ...(row.linea_destino ? { transferredTo: `${row.linea_destino}-${row.interno_destino}` } : {}),

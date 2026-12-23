@@ -18,6 +18,7 @@ import { OperationsStore } from './operations.store';
 import { decodeSecret, encodeSecret, LOCKED_HASH, saveUser } from './users';
 import { password } from '../micros/input';
 import { demoSeed, hashPassword } from '../shared/security';
+import { repairEncoding } from './repair-encoding';
 import { legacyAccreditations } from '../shared/accreditation.repository';
 
 interface UserRow {
@@ -81,6 +82,11 @@ export class PersistenceService implements OnModuleInit, BeforeApplicationShutdo
   }
 
   async hydrate() {
+    // Antes de cargar la memoria, para que no conserve los textos dañados.
+    await this.step('los textos mal codificados', async () => {
+      const repaired = await repairEncoding(this.db);
+      if (repaired) this.logger.log(`Textos reparados: ${repaired}.`);
+    });
     const users = await this.db.query<UserRow>(
       `SELECT u.identificador,u.nombre_completo,u.codigo,u.foto,u.categoria,u.password_hash,
               u.estado,u.creado_en,u.ci,u.correo,u.telefono,u.acepto_terminos_en,r.nombre AS rol

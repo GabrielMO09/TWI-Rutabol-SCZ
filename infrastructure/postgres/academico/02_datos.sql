@@ -1,3 +1,5 @@
+-- Sin esto psql en Windows lee el archivo como WIN1252 y daña las tildes.
+SET client_encoding = 'UTF8';
 BEGIN;
 SET LOCAL search_path TO academico, public;
 -- SOLO DATOS DE PRUEBA, no usar en produccion.
